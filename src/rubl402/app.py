@@ -27,6 +27,7 @@ from rubl402.cashier import Cashier
 from rubl402.config import Settings
 from rubl402.gateway import UPSTREAM_TIMEOUT_S, Gateway
 from rubl402.ledger import Ledger
+from rubl402.llm import OpenAICompatLLM
 from rubl402.prices import load_prices
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
 from rubl402.yookassa import McpYooKassa
@@ -248,6 +249,16 @@ def build_app(
                 ledger,
                 "gateway",
             )
+        owned_llm = None
+        if llm is None and settings.llm_base_url and settings.llm_model:
+            owned_llm = OpenAICompatLLM(
+                settings.llm_base_url,
+                settings.llm_api_key,
+                settings.llm_model,
+                settings.llm_extra_headers,
+                extra_body=settings.llm_extra_body,
+            )
+            llm = owned_llm
         cashier = Cashier(
             llm,
             yookassa,
@@ -373,6 +384,8 @@ def build_app(
                 # сначала дождаться начатого, потом закрывать базу
                 await cashier.drain()
                 await gateway.drain()
+                if owned_llm is not None:
+                    await owned_llm.aclose()
                 ledger.close()
 
     app.router.lifespan_context = lifespan

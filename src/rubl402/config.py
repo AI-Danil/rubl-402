@@ -17,6 +17,7 @@ class Settings:
     llm_api_key: str = field(default="", repr=False)
     llm_model: str = ""
     llm_extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
+    llm_extra_body: dict = field(default_factory=dict, repr=False)
     db_path: str = "rubl402.db"
     prices_path: str = "prices.json"
     seller_name: str = ""
@@ -86,6 +87,22 @@ def load_settings() -> Settings:
             continue
         if f.name == "llm_extra_headers":
             values[f.name] = _parse_headers(name, raw)
+        elif f.name == "llm_extra_body":
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise ValueError(f"{name}: ожидается JSON-объект") from None
+            if not isinstance(body, dict) or body.keys() & {
+                "messages",
+                "tools",
+                "model",
+                "tool_choice",
+                "stream",
+            }:
+                raise ValueError(
+                    f"{name}: ожидается JSON-объект с дополнительными полями"
+                )
+            values[f.name] = body
         elif f.name == "audit_interval_seconds":
             values[f.name] = _parse_interval(name, raw)
         elif f.name in (

@@ -1,4 +1,4 @@
-"""Кассир без модели: пополнение, расчёты и запасной режим.
+"""Кассир: выбор пакета, пополнение, расчёты и запасной режим.
 
 Модель (задача 8) только помогает выбрать пакет и ответить словами; суммы и
 зачисления считает этот код. Зачисление по ответу ЮKassa живёт в settlement.py.
@@ -17,9 +17,11 @@ from typing import Protocol
 from rubl402.auth import RateLimiter, address_key
 from rubl402.guard import MAX_DESCRIPTION, GuardError, check_create_payment
 from rubl402.ledger import EventThrottle, Ledger, Payment, PaymentInProgress
+from rubl402.llm import LLM, LLM_RUN_TIMEOUT_S, ToolAbort, ToolSpec
 from rubl402.money import rub_text
 from rubl402.prices import Package, PriceList
 from rubl402.settlement import check_row
+from rubl402.textsafe import clean_model_text
 from rubl402.yookassa import (
     YOOKASSA_TIMEOUT_S,
     CreateRejected,
@@ -45,6 +47,8 @@ TOPUP_MODES = ("payment", "invoice")
 MAX_TRACKED = 10_000
 EVENT_EVERY_S = 60
 NOTICE_EVERY_S = 3600
+LLM_RUNS_PER_HOUR = 10
+SHARED_LLM_RUNS_PER_HOUR = 30
 
 if CREATING_TTL.total_seconds() <= YOOKASSA_TIMEOUT_S:  # без assert: его вырезает -O
     raise RuntimeError("CREATING_TTL должен быть больше таймаута вызова ЮKassa")
@@ -121,7 +125,7 @@ class Settler(Protocol):
 class Cashier:
     def __init__(
         self,
-        llm,
+        llm: LLM | None,
         yk: YooKassa,
         ledger: Ledger,
         prices: PriceList,
@@ -133,7 +137,7 @@ class Cashier:
     ) -> None:
         if topup_mode not in TOPUP_MODES:
             raise ValueError(f"topup_mode должен быть одним из {TOPUP_MODES}")
-        self._llm = llm  # модель подключает задача 8; без неё — запасной режим
+        self._llm = llm
         self._yk = yk
         self._ledger = ledger
         self._prices = prices
@@ -152,6 +156,12 @@ class Cashier:
         self._flights: set[asyncio.Task] = set()
         self._orphans: set[asyncio.Task] = set()
         self._notice_at: dict[str, float] = {}
+        self._paid_runs = RateLimiter(LLM_RUNS_PER_HOUR, 3600, clock)
+        self._free_runs = RateLimiter(SHARED_LLM_RUNS_PER_HOUR, 3600, clock)
+        self._source_runs = RateLimiter(5, 3600, clock)
+        self._escalations = RateLimiter(1, 3600, clock)
+        self._free_escalations = RateLimiter(10, 3600, clock)
+        self._llm_warnings = RateLimiter(1, 600, clock)
 
     # --- служебное ------------------------------------------------------------
 
@@ -361,7 +371,7 @@ class Cashier:
         source: str | None = None,
         needed: int = 0,
     ) -> TopupResult:
-        """Запасной режим без модели; текст request не используется."""
+        """Сначала возвращает исход уже начатого пополнения."""
         async with self._account_lock(account_id):
             self._notice_stale(account_id)
             row = self._ledger.open_payment(account_id)
@@ -386,6 +396,12 @@ class Cashier:
                 announced = self._unannounced_credit(account_id, needed)
                 if announced is not None:
                     return announced
+            if self._allow_llm(account_id, source):
+                turn = _CashierTurn(self, account_id, source, needed, allow_create=True)
+                await self._run_agent(turn, request)
+                if turn.creation is not None:
+                    async with asyncio.timeout(YOOKASSA_TIMEOUT_S):
+                        return await asyncio.shield(turn.creation)
             return await self._create(
                 account_id, self._fallback_package(needed), source
             )
@@ -403,8 +419,14 @@ class Cashier:
     async def support(
         self, account_id: int, message: str, *, source: str | None = None
     ) -> str:
-        """Ответ без модели: баланс и состояние платежа. Текст вопроса не разбирается."""
+        """Первая строка со статусом строится из журнала после последней проверки."""
         outcome = await self.settle_pending(account_id, source=source)
+        answer = ""
+        if self._allow_llm(account_id, source):
+            turn = _CashierTurn(self, account_id, source, 0, allow_create=False)
+            answer = clean_model_text(await self._run_agent(turn, message), 1000)
+            if turn.last_outcome == "credited":
+                outcome = "credited"
         row = self._ledger.open_payment(account_id)
         parts = [f"Баланс: {rub_text(self._ledger.balance(account_id))}."]
         if row is not None and row.status == "creating":
@@ -414,7 +436,56 @@ class Cashier:
         elif outcome == "credited":
             parts.append("Оплата получена и зачислена.")
         parts.append("Если вопрос не решён, напишите владельцу сервиса.")
-        return " ".join(parts)
+        status = " ".join(parts)
+        return f"{status}\nОтвет помощника: {answer}" if answer else status
+
+    def _allow_llm(self, account_id: int, source: str | None) -> bool:
+        if self._llm is None:
+            return False
+        if self._ledger.has_credit(account_id):
+            allowed = self._paid_runs.allow(account_id)
+        else:
+            key = address_key(source)
+            if self._create_limits.full(key) or self._create_all.full("all"):
+                return False
+            allowed = not self._free_runs.full("all") and self._source_runs.allow(key)
+            if allowed:
+                self._free_runs.allow("all")
+        if not allowed:
+            self._event(
+                "llm_budget_exceeded", "Достигнут часовой предел модели", account_id
+            )
+        return allowed
+
+    async def _run_agent(self, turn: "_CashierTurn", request: str) -> str:
+        if self._llm is None:
+            return ""
+        system = (
+            "Ты Кассир рублёвого MCP-шлюза. Суммы, баланс и статус бери из инструментов. "
+            "Для пополнения получи list_packages, выбери самый дешёвый пакет, покрывающий "
+            "запрос покупателя с учётом баланса, цены и числа вызовов, и вызови create_topup "
+            "ровно один раз. Когда инструмент недоступен, отвечай на вопрос поддержки. "
+            "Оплату подтверждает только ЮKassa."
+        )
+
+        def report(name: str, exc: BaseException) -> None:
+            self._event("tool_error", f"{name}: {type(exc).__name__}", turn.account_id)
+
+        try:
+            async with asyncio.timeout(LLM_RUN_TIMEOUT_S):
+                return await self._llm.run(
+                    system, request[:1000], turn.tools(), on_tool_error=report
+                )
+        except _GuardFallback:
+            return ""
+        except ToolAbort as exc:
+            if exc.__cause__ is not None:
+                raise exc.__cause__
+            raise
+        except Exception:  # noqa: BLE001 - любая ошибка модели включает запасной режим
+            if turn.creation is None and self._llm_warnings.allow("all"):
+                self._event("llm_down", "Модель недоступна, включён запасной режим")
+            return ""
 
     # --- создание платежа ----------------------------------------------------------
 
@@ -594,3 +665,135 @@ class Cashier:
         else:
             message = f"Пополнение на {amount}: {_SHOW}"
         return TopupResult(remote_id, url, package.amount, message)
+
+
+class _GuardFallback(ToolAbort):
+    """Два отказа Стража: дальнейший выбор пакета выполняет код."""
+
+
+class _CashierTurn:
+    """Состояние одного запроса. Модели доступны только описанные здесь действия."""
+
+    def __init__(
+        self,
+        cashier: Cashier,
+        account_id: int,
+        source: str | None,
+        needed: int,
+        *,
+        allow_create: bool,
+    ) -> None:
+        self.cashier = cashier
+        self.account_id = account_id
+        self.source = source
+        self.needed = needed
+        self.allow_create = allow_create
+        self.creation: asyncio.Task[TopupResult] | None = None
+        self.refusals = 0
+        self.escalated = False
+        self.last_outcome = ""
+
+    def tools(self) -> list[ToolSpec]:
+        def spec(name, description, handler, field=None):
+            properties = {field: {"type": "string"}} if field else {}
+            schema = {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties),
+                "additionalProperties": False,
+            }
+
+            async def checked(args):
+                if set(args) != set(properties) or not all(
+                    isinstance(v, str) for v in args.values()
+                ):
+                    raise ValueError("Неверные аргументы")
+                self.cashier._ledger.add_event("cashier_tool", name, self.account_id)
+                return await handler(**args)
+
+            return ToolSpec(name, description, schema, checked)
+
+        tools = [
+            spec(
+                "list_packages",
+                "Пакеты, цены вызовов, баланс и необходимая сумма",
+                self._packages,
+            ),
+            spec("my_balance", "Остаток средств", self._balance),
+            spec("check_my_payment", "Проверить статус оплаты", self._check),
+            spec("escalate", "Передать вопрос владельцу", self._escalate, "reason"),
+        ]
+        if self.allow_create:
+            tools.append(
+                spec(
+                    "create_topup",
+                    "Создать пополнение выбранного пакета",
+                    self._create,
+                    "package_id",
+                )
+            )
+        return tools
+
+    async def _packages(self) -> str:
+        prices = self.cashier._prices
+        balance = self.cashier._ledger.balance(self.account_id)
+        allowed = [p for p in prices.packages if p.amount <= prices.max_topup]
+        sufficient = [p for p in allowed if p.amount + balance >= self.needed]
+        packages = ", ".join(
+            f"{p.id}: {p.title}, {rub_text(p.amount)}" for p in sufficient or allowed
+        )
+        costs = ", ".join(
+            f"{name}: {rub_text(price)}" for name, price in prices.tools.items()
+        )
+        return f"Пакеты: {packages}. Цены за вызов: {costs}. Баланс: {rub_text(balance)}. Цена запрошенного вызова: {rub_text(self.needed)}."
+
+    async def _balance(self) -> str:
+        return rub_text(self.cashier._ledger.balance(self.account_id))
+
+    async def _check(self) -> str:
+        self.last_outcome = await self.cashier.settle_pending(
+            self.account_id, source=self.source
+        )
+        return self.last_outcome
+
+    async def _escalate(self, reason: str) -> str:
+        c = self.cashier
+        free = not c._ledger.has_credit(self.account_id)
+        if (
+            self.escalated
+            or (free and c._free_escalations.full("all"))
+            or not c._escalations.allow(self.account_id)
+        ):
+            return "Предел обращений исчерпан"
+        if free:
+            c._free_escalations.allow("all")
+        self.escalated = True
+        c._ledger.enqueue_notice(
+            "Вопрос покупателя (ответ помощника): " + clean_model_text(reason, 500)
+        )
+        return "Вопрос передан владельцу"
+
+    async def _create(self, package_id: str) -> str:
+        if self.creation is not None:
+            return "Платёж уже создан"
+        try:
+            package = self.cashier._prices.package(package_id)
+            if package is None:
+                raise GuardError("Нет такого пакета")
+            self.creation = asyncio.create_task(
+                self.cashier._create(self.account_id, package, self.source)
+            )
+            # Ссылка на задачу сохраняется до выдачи результата даже при таймауте модели.
+            self.creation.add_done_callback(
+                lambda t: t.exception() if not t.cancelled() else None
+            )
+            await asyncio.shield(self.creation)
+        except GuardError:
+            self.creation = None
+            self.refusals += 1
+            if self.refusals >= 2:
+                raise _GuardFallback from None
+            return "Страж отклонил пакет. Выберите допустимый пакет."
+        except Exception as exc:
+            raise ToolAbort from exc
+        return "Платёж создан"

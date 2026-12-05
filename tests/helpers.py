@@ -199,3 +199,54 @@ def serve_app(app):
                 await task
 
     return running()
+
+
+def chat_reply(content=None, tool_calls=None):
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": tool_calls,
+                },
+                "finish_reason": "tool_calls" if tool_calls else "stop",
+            }
+        ]
+    }
+
+
+def tool_call(name, arguments, call_id="call_1"):
+    import json
+
+    return {
+        "type": "function",
+        "id": call_id,
+        "function": {
+            "name": name,
+            "arguments": json.dumps(arguments)
+            if isinstance(arguments, dict)
+            else arguments,
+        },
+    }
+
+
+class HttpStub:
+    def __init__(self, replies, repeat_last=False):
+        self.replies = list(replies)
+        self.repeat_last = repeat_last
+        self.requests = []
+
+    def client(self):
+        import json
+
+        import httpx2
+
+        def respond(request):
+            self.requests.append(json.loads(request.content))
+            data = self.replies[0]
+            if len(self.replies) > 1 or not self.repeat_last:
+                self.replies.pop(0)
+            return httpx2.Response(200, json=data)
+
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(respond))

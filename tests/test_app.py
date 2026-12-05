@@ -19,6 +19,23 @@ JSON_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
 }
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_build_app_wires_llm_into_cashier(tmp_path, enabled):
+    from rubl402.llm import OpenAICompatLLM
+
+    settings = make_settings(
+        tmp_path, llm_model="demo" if enabled else "", llm_base_url="http://llm.test"
+    )
+    app = build_app(settings, yookassa=FakeYooKassa(), upstream=FakeUpstream())
+    async with app.router.lifespan_context(app):
+        llm = app.state.cashier._llm
+        assert isinstance(llm, OpenAICompatLLM) if enabled else llm is None
+    if enabled:
+        assert llm._client.is_closed
+
+
 INIT = {
     "jsonrpc": "2.0",
     "id": 1,

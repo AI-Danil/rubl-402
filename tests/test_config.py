@@ -22,6 +22,14 @@ def test_defaults():
     assert s.yookassa_mcp_token == ""
 
 
+def test_extra_body_from_env(monkeypatch):
+    monkeypatch.setenv("LLM_EXTRA_BODY", '{"reasoning_effort":"none"}')
+    assert load_settings().llm_extra_body == {"reasoning_effort": "none"}
+    monkeypatch.setenv("LLM_EXTRA_BODY", '["invalid"]')
+    with pytest.raises(ValueError, match="LLM_EXTRA_BODY"):
+        load_settings()
+
+
 def test_empty_string_is_absent(monkeypatch):
     monkeypatch.setenv("DB_PATH", "")
     monkeypatch.setenv("AUDIT_INTERVAL_SECONDS", "")

@@ -443,3 +443,41 @@ class StubCashier:
         if self.support_raises is not None:
             raise self.support_raises
         return self.support_reply
+
+
+class FakeLLM:
+    def __init__(self, script: list[tuple]):
+        self.script = script
+        self.calls = self.runs = 0
+        self.transcript = ""
+        self.tool_names = []
+
+    async def run(self, system, user, tools, max_steps=6, *, on_tool_error=None):
+        from rubl402.llm import ToolAbort
+
+        available = {tool.name: tool.handler for tool in tools}
+        self.tool_names.append(list(available))
+        self.transcript += f"{system}\n{user}\n"
+        self.runs += 1
+        for step in self.script[:max_steps]:
+            self.calls += 1
+            if step[0] == "say":
+                return step[1]
+            _, name, args = step
+            try:
+                reply = await available[name](args)
+            except ToolAbort:
+                raise
+            except Exception as exc:  # noqa: BLE001 - повторяет поведение клиента модели
+                if on_tool_error is not None:
+                    on_tool_error(name, exc)
+                reply = "Не получилось"
+            self.transcript += reply + "\n"
+        return ""
+
+
+class FailingLLM:
+    async def run(self, *args, **kwargs):
+        from rubl402.llm import LLMUnavailable
+
+        raise LLMUnavailable("Модель недоступна")
