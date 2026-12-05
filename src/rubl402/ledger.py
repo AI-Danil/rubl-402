@@ -555,21 +555,52 @@ class Ledger:
     def flag_stale_creating(
         self, older_than: datetime, account_id: int | None = None
     ) -> int:
-        sql = "UPDATE payments SET status = 'failed' WHERE status = 'creating' AND created_at < ?"
+        sql = "SELECT row_id, account_id FROM payments WHERE status = 'creating' AND created_at < ?"
         params: list = [_ts(older_than)]
         if account_id is not None:
             sql += " AND account_id = ?"
             params.append(account_id)
         with self._tx() as db:
-            count = db.execute(sql, params).rowcount
-            if count:
+            count = 0
+            for row in db.execute(sql, params).fetchall():
+                first = db.execute(
+                    "INSERT OR IGNORE INTO notes(kind,key) VALUES ('stale_creating_notice',?)",
+                    (str(row["row_id"]),),
+                ).rowcount
+                if first:
+                    message = f"Возможен неучтённый платёж. Строка {row['row_id']}: исход создания неизвестен. Проверьте кабинет ЮKassa перед rubl402 release-payment --intent-id {row['row_id']}."
+                    self._event(db, "stale_creating", message, row["account_id"])
+                    db.execute(
+                        "INSERT INTO notices(text,created_at) VALUES (?,?)",
+                        (message, _ts(_now())),
+                    )
+                    count += 1
+            return count
+
+    def release_payment(
+        self, row_id: int, *, intent: bool, older_than: datetime, reason: str
+    ) -> bool:
+        """Решение владельца и история сохраняются вместе. Деньги не перемещаются."""
+        condition = (
+            "status='creating' AND payment_id IS NULL AND created_at < ?"
+            if intent
+            else "status='pending'"
+        )
+        params = (row_id, _ts(older_than)) if intent else (row_id,)
+        with self._tx() as db:
+            changed = db.execute(
+                "UPDATE payments SET status='failed' WHERE row_id=? AND credited=0 AND "
+                + condition,
+                params,
+            ).rowcount
+            if changed:
                 self._event(
                     db,
-                    "stale_creating",
-                    f"зависших созданий платежа закрыто: {count}",
-                    account_id,
+                    "payment_released",
+                    f"Владелец освободил строку {row_id}. Причина: {reason[:300]}",
+                    None,
                 )
-            return count
+            return bool(changed)
 
     def payment(self, payment_id: str) -> Payment | None:
         rows = self._q(
@@ -1006,6 +1037,34 @@ class Ledger:
     def mark_notice_sent(self, notice_id: int) -> None:
         with self._tx() as db:
             db.execute("UPDATE notices SET state = 1 WHERE id = ?", (notice_id,))
+
+    def mirror_unsent_notices(self) -> None:
+        """Один раз сохраняет локальную копию недоставленных уведомлений."""
+        with self._tx() as db:
+            rows = db.execute(
+                "SELECT n.id,n.text,n.approval_id FROM notices n "
+                "LEFT JOIN approvals a ON a.id=n.approval_id "
+                "WHERE n.state=0 AND (n.approval_id IS NULL OR a.status='pending') "
+                "AND NOT EXISTS (SELECT 1 FROM notes WHERE kind='notice_mirrored' "
+                "AND key=CAST(n.id AS TEXT)) ORDER BY n.id"
+            ).fetchall()
+            for row in rows:
+                aid = row["approval_id"]
+                text = (
+                    row["text"]
+                    if aid is None
+                    else f"Согласование {aid}. rubl402 approve {aid} / rubl402 reject {aid}. {row['text']}"
+                )
+                self._event(
+                    db,
+                    "owner_notice" if aid is None else "owner_approval_request",
+                    text,
+                    None,
+                )
+                db.execute(
+                    "INSERT INTO notes(kind,key) VALUES ('notice_mirrored',?)",
+                    (str(row["id"]),),
+                )
 
     def fail_notice(self, notice_id: int) -> int:
         with self._tx() as db:

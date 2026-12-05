@@ -11,6 +11,7 @@ from rubl402.cashier import CREATING_TTL, own_prefix
 from rubl402.ledger import Ledger, Payment, split_notice
 from rubl402.llm import LLM, ToolSpec
 from rubl402.money import rub_text
+from rubl402.notify import Notifier, deliver_outbox
 from rubl402.prices import PriceList
 from rubl402.settlement import check_row
 from rubl402.textsafe import clean_model_text
@@ -79,7 +80,7 @@ class Auditor:
         yk: YooKassa,
         ledger: Ledger,
         prices: PriceList,
-        notifier,
+        notifier: Notifier | None,
         *,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] = utcnow,
@@ -314,20 +315,8 @@ class Auditor:
             self.ledger.enqueue_notice(part)
 
     async def _deliver(self):
-        if self.notifier is None:
-            return
-        for entry in self.ledger.unsent_notices():
-            try:
-                if entry["approval_id"] is None:
-                    await self.notifier.notify(entry["text"])
-                else:
-                    await self.notifier.request_approval(
-                        entry["approval_id"], entry["text"]
-                    )
-            except Exception:  # noqa: BLE001 - неудачная доставка остаётся в очереди
-                self.ledger.fail_notice(entry["id"])
-            else:
-                self.ledger.mark_notice_sent(entry["id"])
+        if self.notifier is not None:
+            await deliver_outbox(self.ledger, self.notifier)
 
     def _health(self, report):
         now = self.now()

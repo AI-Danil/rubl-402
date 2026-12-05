@@ -361,7 +361,9 @@ def test_stale_creating_is_flagged(ledger, acc):
         )
         == 1
     )
-    assert ledger.open_payment(acc) is None
+    assert ledger.open_payment(acc).status == "creating"
+    assert ledger.flag_stale_creating(datetime.now(UTC) + timedelta(hours=1)) == 0
+    assert len(ledger.unsent_notices()) == 1
 
 
 def test_payments_to_check_order_and_age(ledger):

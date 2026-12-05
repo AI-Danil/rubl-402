@@ -1,12 +1,17 @@
 """Команды: rubl402 serve, rubl402 revoke."""
 
 import argparse
+import asyncio
 import fcntl
+import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
+from rubl402.cashier import CREATING_TTL
 from rubl402.config import load_settings
 from rubl402.ledger import Ledger
+from rubl402.notify import TelegramError, TelegramNotifier
 
 LOCAL_BINDS = ("127.0.0.1", "localhost", "::1")
 EXIT_FAIL = 2
@@ -52,12 +57,95 @@ def _serve(args: argparse.Namespace) -> int:
 
     from rubl402.app import build_app
 
-    try:
-        app = build_app(settings, probe_yookassa=True)
-    except (ValueError, OSError) as exc:
-        return _fail(f"не удалось собрать сервис: {exc}")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    with lock:
+        try:
+            token = settings.telegram_token.strip()
+            if token and not any(c.isspace() for c in token):
+                asyncio.run(_probe_bot(settings))
+            app = build_app(settings, probe_yookassa=True)
+        except (ValueError, OSError, TelegramError) as exc:
+            return _fail(f"не удалось собрать сервис: {exc}")
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
+
+
+async def _probe_bot(settings):
+    ledger = Ledger(settings.db_path)
+    try:
+        bot = TelegramNotifier(
+            settings.telegram_token, settings.telegram_chat_id, ledger
+        )
+        try:
+            await bot.probe()
+        except TelegramError as exc:
+            if exc.code in (401, 404):
+                raise
+            print(
+                "Telegram временно недоступен. Уведомления останутся в очереди.",
+                file=sys.stderr,
+            )
+        finally:
+            await bot.aclose()
+    finally:
+        ledger.close()
+
+
+def _owner(args):
+    try:
+        path = load_settings().db_path
+        if not Path(path).is_file():
+            print("База шлюза не найдена", file=sys.stderr)
+            return 1
+        ledger = Ledger(path)
+        try:
+            if args.command == "release-payment":
+                if args.intent_id is not None:
+                    row = ledger.payment_by_row(_positive_id(args.intent_id))
+                else:
+                    row = ledger.payment(args.payment_id)
+                if row is not None and ledger.release_payment(
+                    row.row_id,
+                    intent=args.intent_id is not None,
+                    older_than=datetime.now(UTC) - CREATING_TTL,
+                    reason=args.reason,
+                ):
+                    print(
+                        f"Строка {row.row_id} освобождена. Поздняя оплата с известным ID будет проверена."
+                    )
+                    return 0
+                print("Платёж не найден, закрыт или намерение ещё не просрочено")
+                return 1
+            desired = args.command == "approve"
+            aid = _positive_id(args.approval_id)
+            decision = ledger.apply_approval(aid, desired)
+            if decision.payload is None:
+                print("Согласование не найдено")
+                return 1
+            label = "подтверждено" if decision.approved else "отклонено"
+            print(
+                f"Согласование {aid}: {label}"
+                + (" (счёт отозван)" if decision.reason == "revoked" else "")
+            )
+            return 0 if desired == decision.approved else 1
+        finally:
+            ledger.close()
+    except (ValueError, OverflowError, sqlite3.Error, OSError):
+        print(
+            "Не удалось выполнить команду: проверьте номер и доступность базы",
+            file=sys.stderr,
+        )
+        return 1
+
+
+def _positive_id(raw):
+    if (
+        not raw.isascii()
+        or not raw.isdecimal()
+        or len(raw) > 19
+        or not 0 < int(raw) < 2**63
+    ):
+        raise ValueError("Непригодный номер")
+    return int(raw)
 
 
 def _revoke(args: argparse.Namespace) -> int:
@@ -89,6 +177,23 @@ def main(argv: list[str] | None = None) -> int:
     revoke = sub.add_parser("revoke", help="отозвать ключ покупателя")
     revoke.add_argument("account_id", type=int)
     revoke.set_defaults(run=_revoke)
+    for name, help_text in (
+        ("approve", "подтвердить компенсацию"),
+        ("reject", "отклонить компенсацию"),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("approval_id")
+        command.set_defaults(run=_owner)
+    release = sub.add_parser(
+        "release-payment", help="освободить резерв после проверки в кабинете"
+    )
+    choice = release.add_mutually_exclusive_group(required=True)
+    choice.add_argument("payment_id", nargs="?")
+    choice.add_argument(
+        "--intent-id", help="локальный номер просроченного намерения без внешнего ID"
+    )
+    release.add_argument("--reason", default="Проверено владельцем в кабинете ЮKassa")
+    release.set_defaults(run=_owner)
     args = parser.parse_args(argv)
     return args.run(args)
 

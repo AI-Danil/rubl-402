@@ -211,21 +211,9 @@ class Cashier:
         один раз сообщается, что платёж мог появиться без ведома шлюза."""
         try:
             row = self._ledger.open_payment(account_id)
-            if (
-                row is None
-                or row.status != "creating"
-                or row.created_at >= datetime.now(UTC) - CREATING_TTL
-            ):
-                return
-            if self._ledger.note_once("stale_creating_notice", str(row.row_id)):
-                self._alarm(
-                    f"Возможен неучтённый платёж: создание платежа на "
-                    f"{rub_text(row.amount)} (строка {row.row_id}) не завершилось. "
-                    "Проверьте кабинет ЮKassa; счёт покупателя ждёт решения "
-                    "владельца (rubl402 release-payment).",
-                    account_id,
-                    "stale_creating",
-                )
+            cutoff = datetime.now(UTC) - CREATING_TTL
+            if row is not None and row.status == "creating" and row.created_at < cutoff:
+                self._ledger.flag_stale_creating(cutoff, account_id)
         except Exception:  # noqa: BLE001
             _log.warning("не удалось проверить зависшее создание платежа")
 
@@ -771,6 +759,7 @@ class _CashierTurn:
         c._ledger.enqueue_notice(
             "Вопрос покупателя (ответ помощника): " + clean_model_text(reason, 500)
         )
+        c._event("escalation", "Вопрос покупателя передан владельцу", self.account_id)
         return "Вопрос передан владельцу"
 
     async def _create(self, package_id: str) -> str:

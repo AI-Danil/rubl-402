@@ -29,6 +29,12 @@ from rubl402.config import Settings
 from rubl402.gateway import UPSTREAM_TIMEOUT_S, Gateway
 from rubl402.ledger import Ledger
 from rubl402.llm import OpenAICompatLLM
+from rubl402.notify import (
+    LogNotifier,
+    TelegramNotifier,
+    deliver_outbox,
+    quiet_http_logs,
+)
 from rubl402.prices import load_prices
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
 from rubl402.yookassa import McpYooKassa
@@ -54,12 +60,6 @@ _HEADERS = {
         "frame-ancestors 'none'; form-action 'self'"
     ),
 }
-
-
-def quiet_http_logs() -> None:
-    """httpx2 и httpcore на INFO пишут адрес запроса; рядом может быть токен."""
-    for name in ("httpx2", "httpcore"):
-        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _public_base(settings: Settings) -> str:
@@ -257,6 +257,19 @@ def build_app(
                 ledger,
                 "auditor",
             )
+        owned_bot = None
+        if notifier is None:
+            token = settings.telegram_token.strip()
+            if token and any(c.isspace() for c in token):
+                ledger.add_event(
+                    "telegram_misconfigured",
+                    "В токене бота пробел: уведомления пишутся в Журнал",
+                )
+            elif token:
+                owned_bot = TelegramNotifier(
+                    token, settings.telegram_chat_id, ledger, clock=clock
+                )
+            notifier = owned_bot or LogNotifier(ledger)
         owned_llm = None
         if llm is None and settings.llm_base_url and settings.llm_model:
             owned_llm = OpenAICompatLLM(
@@ -387,6 +400,9 @@ def build_app(
                     settings, ledger, gateway, yookassa, wall, probe_yookassa
                 )
                 tasks.append(asyncio.create_task(_retry_loop(gateway)))
+                tasks.append(asyncio.create_task(_outbox_loop(ledger, notifier)))
+                if owned_bot is not None:
+                    tasks.append(asyncio.create_task(owned_bot.poll_forever()))
                 tasks.append(
                     asyncio.create_task(
                         _audit_loop(auditor, settings.audit_interval_seconds)
@@ -402,6 +418,8 @@ def build_app(
                 await gateway.drain()
                 if owned_llm is not None:
                     await owned_llm.aclose()
+                if owned_bot is not None:
+                    await owned_bot.aclose()
                 ledger.close()
 
     app.router.lifespan_context = lifespan
@@ -413,6 +431,15 @@ def build_app(
     return app
 
 
+async def _outbox_loop(ledger, notifier):
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await deliver_outbox(ledger, notifier)
+        except Exception:  # noqa: BLE001 - журнал мог быть временно занят
+            _log.warning("Очередь уведомлений будет проверена повторно")
+
+
 async def _audit_loop(auditor, interval):
     while True:
         await asyncio.sleep(interval)
@@ -422,6 +449,9 @@ async def _audit_loop(auditor, interval):
             except Exception:  # noqa: BLE001 - один сбой не останавливает следующий такт
                 auditor.ledger.add_event(
                     "auditor_crashed", "Сбой фоновой сверки, повтор на следующем такте"
+                )
+                auditor.ledger.enqueue_notice(
+                    "Сбой фоновой сверки, повтор на следующем такте"
                 )
 
 
