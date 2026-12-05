@@ -12,8 +12,6 @@ from rubl402.money import rub_text
 from rubl402.yookassa import (
     PaymentInfo,
     YooKassa,
-    YooKassaError,
-    YooKassaUnavailable,
 )
 
 
@@ -137,7 +135,7 @@ async def check_row(ledger: Ledger, yk: YooKassa, row: Payment, *, alarm: bool) 
         return "waiting"  # создание ещё не подтверждено: спрашивать не о чем
     try:
         outcome = await _check(ledger, yk, fresh, alarm=alarm)
-    except (YooKassaError, YooKassaUnavailable):
+    except Exception:
         ledger.touch_payment_check(fresh.row_id, False)
         raise
     ledger.touch_payment_check(fresh.row_id, True)
@@ -147,6 +145,8 @@ async def check_row(ledger: Ledger, yk: YooKassa, row: Payment, *, alarm: bool) 
 async def _check(ledger: Ledger, yk: YooKassa, row: Payment, *, alarm: bool) -> str:
     if row.kind == "invoice":
         invoice = await yk.get_invoice(row.payment_id)
+        if invoice.id != row.payment_id:
+            return _conflict(ledger, row, invoice.id, alarm=alarm)
         pay_id = row.paid_payment_id or invoice.payment_id
         if pay_id is None:
             if invoice.status == "canceled":
@@ -158,6 +158,16 @@ async def _check(ledger: Ledger, yk: YooKassa, row: Payment, *, alarm: bool) -> 
     else:
         pay_id = row.payment_id
     info = await yk.get_payment(pay_id)
+    if info.id != pay_id:
+        _finding(
+            ledger,
+            "payment_id_mismatch",
+            f"{pay_id}:{info.id}",
+            f"Ответ ЮKassa относится к другому платежу. Платёж {pay_id} не зачислен, решает владелец.",
+            row.account_id,
+            alarm=alarm,
+        )
+        return "invalid"
     if info.status == "canceled":
         if row.kind == "invoice":
             return "waiting"  # неудачная попытка оплаты: счёт можно оплатить заново

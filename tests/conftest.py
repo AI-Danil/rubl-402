@@ -71,3 +71,19 @@ def cashier(ledger, yk, clock):
     from helpers import make_cashier
 
     return make_cashier(ledger, yk, clock=clock)
+
+
+@pytest.fixture
+def notifier():
+    from fakes import FakeNotifier
+
+    return FakeNotifier()
+
+
+@pytest.fixture
+def auditor(ledger, yk, prices, notifier):
+    from fakes import FakeLLM
+
+    from rubl402.auditor import Auditor
+
+    return Auditor(FakeLLM([("say", "ok")]), yk, ledger, prices, notifier)

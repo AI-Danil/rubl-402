@@ -167,6 +167,8 @@ class Payment:
     paid_payment_id: str | None
     created_at: datetime
     credited_at: datetime | None = None
+    last_checked: datetime | None = None
+    check_failures: int = 0
 
 
 class RefundOutcome(NamedTuple):
@@ -216,6 +218,8 @@ def _payment(row: sqlite3.Row) -> Payment:
         paid_payment_id=row["paid_payment_id"],
         created_at=_dt(row["created_at"]),
         credited_at=_dt(row["credited_at"]),
+        last_checked=_dt(row["last_checked"]),
+        check_failures=row["check_failures"],
     )
 
 
@@ -233,7 +237,7 @@ class Ledger:
             # executescript коммитит сам, поэтому схема идёт по одному оператору
             for statement in _split_script(_SCHEMA):
                 self._db.execute(statement)
-            self._purge_old()
+            self.purge_old()
         except BaseException:
             self._db.close()
             raise
@@ -259,7 +263,7 @@ class Ledger:
         with self._lock:
             return self._db.execute(sql, params).fetchall()
 
-    def _purge_old(self) -> None:
+    def purge_old(self) -> None:
         border = _ts(_now() - RETENTION)
         with self._tx() as db:
             db.execute("DELETE FROM events WHERE created_at < ?", (border,))
@@ -592,7 +596,7 @@ class Ledger:
         rows = self._q(
             "SELECT * FROM payments WHERE credited = 0 AND payment_id IS NOT NULL "
             "AND status IN ('pending','failed') "
-            "AND (created_at >= ? OR last_checked IS NULL OR last_checked < ?) "
+            "AND ((created_at >= ? AND check_failures < 20) OR last_checked IS NULL OR last_checked <= ?) "
             "ORDER BY last_checked IS NOT NULL, last_checked, row_id LIMIT ?",
             (_ts(now - timedelta(days=7)), _ts(now - timedelta(days=1)), limit),
         )
@@ -792,7 +796,9 @@ class Ledger:
             self._insert_entry(db, account_id, "compensation", amount, reason=reason)
             return True
 
-    def create_approval(self, kind: str, payload: dict) -> int:
+    def create_approval(
+        self, kind: str, payload: dict, *, notice: str | None = None
+    ) -> int:
         if kind != "compensation":
             raise ValueError("неизвестный вид согласования")
         account_id, amount, reason = (
@@ -803,13 +809,23 @@ class Ledger:
         if type(account_id) is not int or not isinstance(reason, str):
             raise ValueError("в payload нужны account_id (int) и reason (str)")
         _check_amount(amount)
+        if notice is not None and (
+            not isinstance(notice, str) or not 0 < len(notice) <= MAX_TEXT
+        ):
+            raise ValueError("некорректный текст согласования")
         nonce = "".join(secrets.choice(_TAG_ALPHABET) for _ in range(8))
         with self._tx() as db:
             cur = db.execute(
                 "INSERT INTO approvals(kind, payload, nonce, created_at) VALUES (?,?,?,?)",
                 (kind, json.dumps(payload, ensure_ascii=False), nonce, _ts(_now())),
             )
-            return cur.lastrowid
+            approval_id = cur.lastrowid
+            if notice is not None:
+                db.execute(
+                    "INSERT INTO notices(text, approval_id, created_at) VALUES (?,?,?)",
+                    (notice, approval_id, _ts(_now())),
+                )
+            return approval_id
 
     def approval(self, approval_id: int) -> dict | None:
         rows = self._q("SELECT * FROM approvals WHERE id = ?", (approval_id,))
@@ -880,6 +896,33 @@ class Ledger:
                 > 0
             )
 
+    def list_refund(self, refund_id: str, payment_id: str) -> None:
+        """Запомнить и поставить новый возврат в очередь в одной транзакции."""
+        with self._tx() as db:
+            added = db.execute(
+                "INSERT OR IGNORE INTO notes(kind, key) VALUES ('refund_listed', ?)",
+                (refund_id,),
+            ).rowcount
+            if added:
+                db.execute(
+                    "INSERT OR IGNORE INTO deferred(kind,key,data,first_seen) "
+                    "VALUES ('refund',?,?,?)",
+                    (refund_id, payment_id, _ts(_now())),
+                )
+
+    def refunds_to_check(
+        self, limit: int, now: datetime, max_failures: int
+    ) -> list[dict]:
+        return [
+            dict(row)
+            for row in self._q(
+                "SELECT key, data, failures FROM deferred WHERE kind='refund' "
+                "AND (failures < ? OR last_try IS NULL OR last_try <= ?) "
+                "ORDER BY last_try IS NOT NULL,last_try,first_seen LIMIT ?",
+                (max_failures, _ts(now - timedelta(days=1)), limit),
+            )
+        ]
+
     def deferred(self, kind: str, limit: int | None = None) -> list[dict]:
         sql = (
             "SELECT key, data, first_seen, last_try FROM deferred WHERE kind = ? "
@@ -927,6 +970,10 @@ class Ledger:
             db.execute(
                 "INSERT OR REPLACE INTO marks(name, at) VALUES (?,?)", (name, _ts(at))
             )
+
+    def clear_mark(self, name: str) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM marks WHERE name = ?", (name,))
 
     # --- очередь уведомлений -----------------------------------------------
 

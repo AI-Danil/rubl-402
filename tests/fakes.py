@@ -4,7 +4,7 @@ import asyncio
 import copy
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from rubl402.cashier import TopupResult
 from rubl402.money import to_value
@@ -18,6 +18,7 @@ from rubl402.yookassa import (
     ReceiptRequired,
     RefundInfo,
     ToolError,
+    YooKassaBadReply,
     YooKassaForbidden,
     YooKassaUnavailable,
 )
@@ -57,6 +58,11 @@ class FakeYooKassa:
         self.last_skipped = 0
         self.last_skipped_ids: list[str] = []
         self._hidden: set[str] = set()
+        self.currencies = {}
+        self.raise_on_get_payment = {}
+        self.fail_get_refund = set()
+        self.get_refund_payment_override = {}
+        self.refunds_list_override = None
         self._seq = 0
 
     def _count(self, name: str) -> None:
@@ -90,6 +96,10 @@ class FakeYooKassa:
 
     async def get_payment(self, payment_id: str) -> PaymentInfo:
         self._count("get_payment")
+        if payment_id in self.raise_on_get_payment:
+            raise self.raise_on_get_payment[payment_id]
+        if self.currencies.get(payment_id, "RUB") != "RUB":
+            raise YooKassaBadReply("Чужая валюта")
         if self.on_get_payment is not None:
             self.on_get_payment()
         if payment_id not in self.payments:
@@ -155,23 +165,34 @@ class FakeYooKassa:
         cursor = None
         while True:
             page = self.page("payments", since, status, limit=100, cursor=cursor)
-            result.extend(self._payment_from_raw(raw) for raw in page[LIST_FIELD])
+            for raw in page[LIST_FIELD]:
+                if raw["amount"]["currency"] == "RUB":
+                    result.append(self._payment_from_raw(raw))
             cursor = page[CURSOR_FIELD]
             if cursor is None:
                 break
-        self.last_skipped, self.last_skipped_ids = 0, []
+        if self.refunds_list_override is None:
+            self.last_skipped, self.last_skipped_ids = 0, []
         return result
 
     async def get_refund(self, refund_id: str) -> RefundInfo:
         self._count("get_refund")
+        if refund_id in self.fail_get_refund:
+            raise YooKassaUnavailable("нет связи")
         if self.refunds_forbidden:
             raise YooKassaForbidden("forbidden", "Transaction forbidden")
         if refund_id not in self.refunds:
             raise ToolError("not_found", "Incorrect refund_id", "refund_id")
-        return replace(self.refunds[refund_id])
+        info = replace(self.refunds[refund_id])
+        info.payment_id = self.get_refund_payment_override.get(
+            refund_id, info.payment_id
+        )
+        return info
 
     async def get_refunds_list(self, since: datetime) -> list[RefundInfo]:
         self._count("get_refunds")
+        if self.refunds_list_override is not None:
+            return list(self.refunds_list_override)
         if self.refunds_forbidden:
             raise YooKassaForbidden("forbidden", "Transaction forbidden")
         if self.fail_lists:
@@ -230,6 +251,17 @@ class FakeYooKassa:
 
     def forget_in_lists(self, payment_id: str) -> None:
         self._hidden.add(payment_id)
+
+    def add_payment(self, id, status, amount, description, currency="RUB"):
+        self.payments[id] = PaymentInfo(id, status, amount, None, description)
+        self.created_at[id] = datetime.now(UTC)
+        self.currencies[id] = currency
+
+    def age_payment(self, payment_id, *, hours=0, days=0):
+        self.created_at[payment_id] -= timedelta(days=days, hours=hours)
+
+    def age_refund(self, refund_id, *, days=0):
+        self.created_at[refund_id] -= timedelta(days=days)
 
     # -- действия «человека» --
 
@@ -297,7 +329,10 @@ class FakeYooKassa:
         raw = {
             "id": info.id,
             "status": info.status,
-            "amount": {"value": to_value(info.amount), "currency": "RUB"},
+            "amount": {
+                "value": to_value(info.amount),
+                "currency": self.currencies.get(payment_id, "RUB"),
+            },
             "description": info.description,
             "created_at": self.created_at[payment_id].isoformat(),
         }
@@ -443,6 +478,23 @@ class StubCashier:
         if self.support_raises is not None:
             raise self.support_raises
         return self.support_reply
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.messages = []
+        self.approvals = []
+        self.fail = False
+
+    async def notify(self, text):
+        if self.fail:
+            raise RuntimeError("сбой доставки")
+        self.messages.append(text)
+
+    async def request_approval(self, approval_id, text):
+        if self.fail:
+            raise RuntimeError("сбой доставки")
+        self.approvals.append((approval_id, text))
 
 
 class FakeLLM:

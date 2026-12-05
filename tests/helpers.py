@@ -79,6 +79,19 @@ class Clock:
         self.now += seconds
 
 
+def days_ago(n):
+    return datetime.now(UTC) - timedelta(days=n)
+
+
+def age_deferred(ledger, kind, key, days):
+    old = days_ago(days).isoformat()
+    with ledger._tx() as db:
+        db.execute(
+            "UPDATE deferred SET first_seen=?,last_try=? WHERE kind=? AND key=?",
+            (old, old, kind, key),
+        )
+
+
 def age_payment(
     ledger: Ledger,
     payment_id: str | None = None,

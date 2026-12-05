@@ -22,6 +22,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from rubl402.auditor import Auditor
 from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
 from rubl402.cashier import Cashier
 from rubl402.config import Settings
@@ -242,12 +243,19 @@ def build_app(
                 settings.upstream_token or None,
                 timeout=UPSTREAM_TIMEOUT_S,
             )
+        audit_yk = yookassa
         if yookassa is None:
             yookassa = McpYooKassa(
                 settings.yookassa_mcp_url,
                 settings.yookassa_mcp_token,
                 ledger,
                 "gateway",
+            )
+            audit_yk = McpYooKassa(
+                settings.yookassa_mcp_url,
+                settings.yookassa_mcp_token,
+                ledger,
+                "auditor",
             )
         owned_llm = None
         if llm is None and settings.llm_base_url and settings.llm_model:
@@ -274,6 +282,9 @@ def build_app(
             upstream,
             cashier,
             free_per_address=settings.max_concurrent_free_per_address,
+        )
+        auditor = Auditor(
+            llm, audit_yk, ledger, prices, notifier, clock=clock, now=wall
         )
     except BaseException:
         ledger.close()
@@ -376,6 +387,11 @@ def build_app(
                     settings, ledger, gateway, yookassa, wall, probe_yookassa
                 )
                 tasks.append(asyncio.create_task(_retry_loop(gateway)))
+                tasks.append(
+                    asyncio.create_task(
+                        _audit_loop(auditor, settings.audit_interval_seconds)
+                    )
+                )
                 yield state
             finally:
                 for task in tasks:
@@ -392,8 +408,21 @@ def build_app(
     app.state.ledger = ledger
     app.state.gateway = gateway
     app.state.cashier = cashier
+    app.state.auditor = auditor
     app.state.notifier = notifier
     return app
+
+
+async def _audit_loop(auditor, interval):
+    while True:
+        await asyncio.sleep(interval)
+        for action in (auditor.run_once, auditor.daily_report):
+            try:
+                await action()
+            except Exception:  # noqa: BLE001 - один сбой не останавливает следующий такт
+                auditor.ledger.add_event(
+                    "auditor_crashed", "Сбой фоновой сверки, повтор на следующем такте"
+                )
 
 
 async def _on_start(
