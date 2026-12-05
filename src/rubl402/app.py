@@ -288,6 +288,7 @@ def build_app(
             settings.seller_name,
             clock=clock,
             topup_mode=settings.topup_mode,
+            invoices_enabled=settings.invoices_enabled,
         )
         gateway = Gateway(
             ledger,

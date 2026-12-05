@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Protocol
 
 from rubl402.auth import RateLimiter, address_key
@@ -134,6 +135,7 @@ class Cashier:
         clock: Callable[[], float] = time.monotonic,
         check_every_s: float = 10,
         topup_mode: str = "payment",
+        invoices_enabled: bool = False,
     ) -> None:
         if topup_mode not in TOPUP_MODES:
             raise ValueError(f"topup_mode должен быть одним из {TOPUP_MODES}")
@@ -145,6 +147,7 @@ class Cashier:
         self._clock = clock
         self._check_every = check_every_s
         self._mode = topup_mode
+        self._invoices_enabled = invoices_enabled
         self._events = EventThrottle(ledger, EVENT_EVERY_S, clock)
         self._create_limits = RateLimiter(CREATES_PER_HOUR_PER_SOURCE, 3600, clock)
         self._create_all = RateLimiter(EMERGENCY_CREATES_PER_HOUR, 3600, clock)
@@ -391,18 +394,30 @@ class Cashier:
                     async with asyncio.timeout(YOOKASSA_TIMEOUT_S):
                         return await asyncio.shield(turn.creation)
             return await self._create(
-                account_id, self._fallback_package(needed), source
+                account_id, self._fallback_package(needed), source, self._mode
             )
 
     async def create_topup(
         self, account_id: int, package_id: str, *, source: str | None = None
+    ) -> TopupResult:
+        return await self._create_package(account_id, package_id, source, self._mode)
+
+    async def create_invoice_topup(
+        self, account_id: int, package_id: str, *, source: str | None = None
+    ) -> TopupResult:
+        if not self._invoices_enabled:
+            raise GuardError("Выставление отдельного счёта выключено")
+        return await self._create_package(account_id, package_id, source, "invoice")
+
+    async def _create_package(
+        self, account_id: int, package_id: str, source: str | None, kind: str
     ) -> TopupResult:
         package = self._prices.package(package_id)
         if package is None:
             raise GuardError("нет такого пакета пополнения")
         async with self._account_lock(account_id):
             self._notice_stale(account_id)
-            return await self._create(account_id, package, source)
+            return await self._create(account_id, package, source, kind)
 
     async def support(
         self, account_id: int, message: str, *, source: str | None = None
@@ -455,6 +470,11 @@ class Cashier:
             "ровно один раз. Когда инструмент недоступен, отвечай на вопрос поддержки. "
             "Оплату подтверждает только ЮKassa."
         )
+        if self._invoices_enabled and turn.allow_create:
+            system += (
+                " Если покупатель явно попросил выставить счёт, используй "
+                "create_invoice_topup вместо create_topup, только один раз."
+            )
 
         def report(name: str, exc: BaseException) -> None:
             self._event("tool_error", f"{name}: {type(exc).__name__}", turn.account_id)
@@ -478,11 +498,13 @@ class Cashier:
     # --- создание платежа ----------------------------------------------------------
 
     async def _create(
-        self, account_id: int, package: Package, source: str | None
+        self, account_id: int, package: Package, source: str | None, kind: str
     ) -> TopupResult:
         """Цепочка идёт отдельной задачей под shield: отмена запроса её не обрывает,
         и строка в Журнале не теряет платёж, уже созданный в ЮKassa."""
-        task = asyncio.create_task(self._create_chain(account_id, package, source))
+        task = asyncio.create_task(
+            self._create_chain(account_id, package, source, kind)
+        )
         self._flights.add(task)
         task.add_done_callback(self._chain_done)
         try:
@@ -523,7 +545,7 @@ class Cashier:
         return f"{own_prefix(tag)} пополнение{number}, {self._seller}"[:MAX_DESCRIPTION]
 
     async def _create_chain(
-        self, account_id: int, package: Package, source: str | None
+        self, account_id: int, package: Package, source: str | None, kind: str
     ) -> TopupResult:
         key = address_key(source)
         spent = False
@@ -540,7 +562,6 @@ class Cashier:
                 self._create_limits.refund(key)
                 self._create_all.refund("all")
 
-        kind = "invoice" if self._mode == "invoice" else "payment"
         try:
             check_create_payment(
                 self._prices,
@@ -716,10 +737,19 @@ class _CashierTurn:
                 spec(
                     "create_topup",
                     "Создать пополнение выбранного пакета",
-                    self._create,
+                    partial(self._create, kind=self.cashier._mode),
                     "package_id",
                 )
             )
+            if self.cashier._invoices_enabled:
+                tools.append(
+                    spec(
+                        "create_invoice_topup",
+                        "Выставить счёт ЮKassa на выбранный пакет",
+                        partial(self._create, kind="invoice"),
+                        "package_id",
+                    )
+                )
         return tools
 
     async def _packages(self) -> str:
@@ -762,7 +792,7 @@ class _CashierTurn:
         c._event("escalation", "Вопрос покупателя передан владельцу", self.account_id)
         return "Вопрос передан владельцу"
 
-    async def _create(self, package_id: str) -> str:
+    async def _create(self, package_id: str, *, kind: str) -> str:
         if self.creation is not None:
             return "Платёж уже создан"
         try:
@@ -770,7 +800,7 @@ class _CashierTurn:
             if package is None:
                 raise GuardError("Нет такого пакета")
             self.creation = asyncio.create_task(
-                self.cashier._create(self.account_id, package, self.source)
+                self.cashier._create(self.account_id, package, self.source, kind)
             )
             # Ссылка на задачу сохраняется до выдачи результата даже при таймауте модели.
             self.creation.add_done_callback(
