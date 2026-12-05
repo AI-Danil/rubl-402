@@ -13,3 +13,14 @@ docs/superpowers/rehearsal-archive/
 docs/superpowers/rehearsal-notes.md
 docs/superpowers/rehearsal-run.md
 docs/superpowers/rehearsal-agents.md
+.env.*
+!.env.example
+*.db-wal
+*.db-shm
+*.db-journal
+*.lock
+!uv.lock
+.superpowers/
+*-E
+*.orig
+*.bak
