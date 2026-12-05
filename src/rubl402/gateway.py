@@ -169,7 +169,16 @@ class Gateway:
     ) -> CallOutcome:
         arguments = {} if arguments is None else arguments
         if name in SERVICE_TOOLS:
-            return await self._service(account_id, name, arguments, source)
+            out = await self._service(account_id, name, arguments, source)
+            if out.is_error and "повторите" in out.text and name not in out.text:
+                # агент должен знать, какой инструмент повторять, а не угадывать
+                return CallOutcome(
+                    f"{out.text} (повторять инструмент {name})",
+                    True,
+                    out.structured,
+                    out.parts,
+                )
+            return out
         price = None if name.startswith(SERVICE_PREFIX) else self._prices.price(name)
         if price is None:
             return _error(_NO_TOOL)

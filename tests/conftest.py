@@ -50,3 +50,24 @@ def acc_with_10000(ledger, acc):
     register_payment(ledger, acc, "pay-seed", 10000, "https://pay/seed")
     assert ledger.credit_payment("pay-seed", 10000) is True
     return acc
+
+
+@pytest.fixture
+def yk():
+    from fakes import FakeYooKassa
+
+    return FakeYooKassa()
+
+
+@pytest.fixture
+def clock():
+    from helpers import Clock
+
+    return Clock()
+
+
+@pytest.fixture
+def cashier(ledger, yk, clock):
+    from helpers import make_cashier
+
+    return make_cashier(ledger, yk, clock=clock)

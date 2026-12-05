@@ -88,3 +88,19 @@ def test_public_host_no_scheme(monkeypatch):
     monkeypatch.setenv("PUBLIC_HOST", "https://gw.example.ru")
     with pytest.raises(ValueError, match="PUBLIC_HOST"):
         load_settings()
+
+
+def test_topup_mode(monkeypatch):
+    monkeypatch.delenv("RUBL402_TOPUP_MODE", raising=False)
+    assert load_settings().topup_mode == "payment"  # безопасный и прежний режим
+    monkeypatch.setenv("RUBL402_TOPUP_MODE", "invoice")
+    assert load_settings().topup_mode == "invoice"
+    monkeypatch.setenv("RUBL402_TOPUP_MODE", "")
+    assert load_settings().topup_mode == "payment"
+
+
+@pytest.mark.parametrize("bad", ["Invoice", "invoices", "true", "0"])
+def test_topup_mode_rejects_unknown_value(monkeypatch, bad):
+    monkeypatch.setenv("RUBL402_TOPUP_MODE", bad)
+    with pytest.raises(ValueError, match="RUBL402_TOPUP_MODE"):
+        load_settings()

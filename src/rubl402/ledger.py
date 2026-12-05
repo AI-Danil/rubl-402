@@ -166,6 +166,7 @@ class Payment:
     kind: str
     paid_payment_id: str | None
     created_at: datetime
+    credited_at: datetime | None = None
 
 
 class RefundOutcome(NamedTuple):
@@ -214,6 +215,7 @@ def _payment(row: sqlite3.Row) -> Payment:
         kind=row["kind"],
         paid_payment_id=row["paid_payment_id"],
         created_at=_dt(row["created_at"]),
+        credited_at=_dt(row["credited_at"]),
     )
 
 
@@ -625,6 +627,25 @@ class Ledger:
                     "UPDATE payments SET status = 'canceled' WHERE (payment_id = ? OR paid_payment_id = ?) "
                     "AND credited = 0 AND status IN ('pending','failed')",
                     (payment_id, payment_id),
+                ).rowcount
+                > 0
+            )
+
+    def reduce_payment_amount(self, row_id: int, amount: int) -> bool:
+        """Уменьшает запрошенную сумму до фактически оплаченной, только вниз.
+
+        Нужно, когда ЮKassa подтвердила меньше запрошенного: credit_payment требует
+        точного совпадения, а предел возврата считается от зачисленного. Вверх,
+        на зачисленной и на закрытой (canceled) строке не действует: False.
+        Повтор безопасен: сумма уже равна — False, ничего не меняется.
+        """
+        _check_amount(amount)
+        with self._tx() as db:
+            return (
+                db.execute(
+                    "UPDATE payments SET amount = ? WHERE row_id = ? AND amount > ? "
+                    "AND credited = 0 AND status IN ('pending','failed')",
+                    (amount, row_id, amount),
                 ).rowcount
                 > 0
             )

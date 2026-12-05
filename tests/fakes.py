@@ -50,6 +50,10 @@ class FakeYooKassa:
         self.fail_lists = False
         self.receipt_required = False
         self.refunds_forbidden = False
+        self.create_delay = 0.0  # секунд до ответа create_payment / create_invoice
+        self.on_get_payment: Callable[[], None] | None = None
+        self.omit_url = False  # ответ создания без ссылки на оплату
+        self.invoice_requests: list[dict] = []  # что реально ушло в create_invoice
         self.last_skipped = 0
         self.last_skipped_ids: list[str] = []
         self._hidden: set[str] = set()
@@ -70,13 +74,14 @@ class FakeYooKassa:
             raise ReceiptRequired(
                 "invalid_request", "Receipt is missing or illegal", "receipt"
             )
+        if self.create_delay:
+            await asyncio.sleep(self.create_delay)
         if self.fail_create is not None:
             raise self.fail_create
         self._seq += 1
         payment_id = _uuid_like(self._seq)
-        info = PaymentInfo(
-            payment_id, "pending", amount, f"https://pay.test/{payment_id}", ""
-        )
+        url = None if self.omit_url else f"https://pay.test/{payment_id}"
+        info = PaymentInfo(payment_id, "pending", amount, url, "")
         self.payments[payment_id] = info
         self.created_at[payment_id] = datetime.now(UTC)
         if self.lose_create_reply:
@@ -85,6 +90,8 @@ class FakeYooKassa:
 
     async def get_payment(self, payment_id: str) -> PaymentInfo:
         self._count("get_payment")
+        if self.on_get_payment is not None:
+            self.on_get_payment()
         if payment_id not in self.payments:
             raise ToolError("not_found", "Incorrect payment_id", "payment_id")
         info = replace(self.payments[payment_id])
@@ -108,10 +115,20 @@ class FakeYooKassa:
             raise ValueError("expires_at должен быть с часовым поясом")
         if not cart or sum(i["price"] * i["quantity"] for i in cart) != amount:
             raise ValueError("корзина не сходится с суммой счёта")
+        if self.create_delay:
+            await asyncio.sleep(self.create_delay)
         if self.fail_create is not None:
             raise self.fail_create
         self._seq += 1
         invoice_id = f"in-{_uuid_like(self._seq)}"
+        self.invoice_requests.append(
+            {
+                "amount": amount,
+                "description": description,
+                "cart": copy.deepcopy(cart),
+                "expires_at": expires_at,
+            }
+        )
         info = InvoiceInfo(
             invoice_id, "pending", amount, f"https://pay.test/{invoice_id}", None
         )

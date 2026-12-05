@@ -657,3 +657,27 @@ def test_create_account_validation(ledger):
 def test_reserve_for_unknown_account(ledger):
     with pytest.raises(ValueError):
         ledger.reserve_payment(404, 100)
+
+
+def test_reduce_payment_amount_only_down_and_only_before_credit(ledger, acc):
+    register_payment(ledger, acc, "p-red", 30000, "u")
+    row = ledger.payment("p-red").row_id
+    for bad in (0, -1, 5.0, True):
+        with pytest.raises(ValueError):
+            ledger.reduce_payment_amount(row, bad)
+    assert ledger.reduce_payment_amount(row, 30000) is False  # не меньше
+    assert ledger.reduce_payment_amount(row, 40000) is False  # вверх нельзя
+    assert ledger.reduce_payment_amount(row, 10000) is True
+    with pytest.raises(ValueError):
+        ledger.credit_payment("p-red", 30000)  # строка теперь на 10000
+    assert ledger.credit_payment("p-red", 10000) is True
+    assert ledger.reduce_payment_amount(row, 5000) is False  # зачисленную не трогаем
+    assert ledger.balance(acc) == 10000
+    assert ledger.reduce_payment_amount(999, 1) is False
+
+
+def test_payment_exposes_credited_at(ledger, acc):
+    register_payment(ledger, acc, "p-at", 10000, "u")
+    assert ledger.payment("p-at").credited_at is None
+    ledger.credit_payment("p-at", 10000)
+    assert ledger.payment("p-at").credited_at is not None

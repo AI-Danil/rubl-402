@@ -24,10 +24,13 @@ class Settings:
     telegram_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
     invoices_enabled: bool = False
+    # payment — create_payment; invoice — create_invoice (магазин требует чек)
+    topup_mode: str = "payment"
     public_host: str = ""
     audit_interval_seconds: float = 300.0
 
 
+TOPUP_ENV = "RUBL402_TOPUP_MODE"  # единственная переменная с префиксом
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?")
 
 
@@ -68,7 +71,7 @@ def _parse_host(name: str, raw: str) -> str:
 def load_settings() -> Settings:
     values: dict[str, object] = {}
     for f in fields(Settings):
-        name = f.name.upper()
+        name = TOPUP_ENV if f.name == "topup_mode" else f.name.upper()
         raw = os.environ.get(name, "")
         if raw == "":
             continue
@@ -76,6 +79,10 @@ def load_settings() -> Settings:
             values[f.name] = _parse_headers(name, raw)
         elif f.name == "audit_interval_seconds":
             values[f.name] = _parse_interval(name, raw)
+        elif f.name == "topup_mode":
+            if raw not in ("payment", "invoice"):
+                raise ValueError(f"{name}: ожидается payment или invoice")
+            values[f.name] = raw
         elif f.name == "invoices_enabled":
             values[f.name] = _parse_bool(name, raw)
         elif f.name == "public_host":
