@@ -53,6 +53,13 @@ class McpUpstream:
 
     async def _session_run(self, work):
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        endpoint = httpx2.URL(self._url)
+
+        async def check_target(request):
+            # SDK может самостоятельно следовать перенаправлению на другой путь.
+            if request.url != endpoint:
+                raise UpstreamError("Изменился адрес запроса к продавцу")
+
         failure: Exception | None = None
         result = None
         try:
@@ -62,6 +69,7 @@ class McpUpstream:
                     timeout=httpx2.Timeout(self._timeout),
                     # токен продавца не должен уйти на чужой адрес по перенаправлению
                     follow_redirects=False,
+                    event_hooks={"request": [check_target]},
                 ) as http,
                 streamable_http_client(url=self._url, http_client=http) as (
                     read,

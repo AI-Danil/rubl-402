@@ -167,9 +167,46 @@ def _revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _init(args):
+    from rubl402.onboard import onboard
+    from rubl402.upstream import UpstreamError
+
+    try:
+        settings = load_settings()
+        return asyncio.run(
+            onboard(
+                settings,
+                args.upstream,
+                args.output or settings.prices_path,
+                yes=args.yes,
+                force=args.force,
+            )
+        )
+    except FileExistsError:
+        return _fail(
+            "Прайс уже существует. Укажите --output для другого файла или --force для замены."
+        )
+    except UpstreamError:
+        return _fail(
+            "Не удалось получить каталог продавца. Проверьте конечный адрес и доступ."
+        )
+    except (OSError, ValueError, EOFError):
+        return _fail(
+            "Не удалось настроить прайс. Проверьте настройки, адрес, каталог и путь записи."
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rubl402")
     sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="создать прайс по каталогу MCP продавца")
+    init.add_argument("--upstream", required=True)
+    init.add_argument("--output", help="путь прайса; по умолчанию PRICES_PATH")
+    init.add_argument("--yes", action="store_true", help="записать без вопроса")
+    init.add_argument(
+        "--force", action="store_true", help="заменить существующий прайс"
+    )
+    init.set_defaults(run=_init)
     serve = sub.add_parser("serve", help="запустить шлюз")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
