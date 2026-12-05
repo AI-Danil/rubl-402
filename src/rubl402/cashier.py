@@ -435,6 +435,11 @@ class Cashier:
                 self._orphans.add(task)
             raise
 
+    async def drain(self, timeout: float = YOOKASSA_TIMEOUT_S + 5) -> None:
+        """При остановке: дождаться начатого создания платежа, затем закрывать базу."""
+        if self._flights:
+            await asyncio.wait(set(self._flights), timeout=timeout)
+
     def _chain_done(self, task: asyncio.Task) -> None:
         self._flights.discard(task)
         if task in self._orphans:

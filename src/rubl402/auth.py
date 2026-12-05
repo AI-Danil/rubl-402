@@ -1,11 +1,41 @@
-"""Источник запроса и ограничитель частоты. Ключи покупателей допишет задача 7."""
+"""Ключи покупателей, источник запроса и ограничитель частоты."""
 
+import hashlib
 import ipaddress
+import secrets
 import time
 from collections import deque
 from collections.abc import Callable, Hashable
 
+from rubl402.ledger import Ledger
+
 MAX_KEYS = 10_000
+KEY_PREFIX = "r402_"
+
+
+def new_key() -> str:
+    return KEY_PREFIX + secrets.token_urlsafe(32)
+
+
+def hash_key(key: str) -> str:
+    """В базе хранится только хеш: утечка файла не раскрывает ключи."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def resolve(ledger: Ledger, authorization: str | None) -> int | None:
+    """Единственная проверка ключа: счёт по «Bearer <ключ>» или None.
+
+    Отозванный счёт, неизвестный ключ, пустой заголовок и чужая схема — None.
+    """
+    if not authorization:
+        return None
+    parts = authorization.split(" ")
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return None
+    account_id = ledger.account_by_key_hash(hash_key(parts[1]))
+    if account_id is None or ledger.account_revoked(account_id):
+        return None
+    return account_id
 
 
 def address_key(raw: str | None) -> str:

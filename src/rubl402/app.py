@@ -1,0 +1,416 @@
+"""Сборка сервиса: MCP для покупателей, страница ключа, фоновые задачи.
+
+build_app в сеть не ходит: внешние службы подменяются именованными параметрами.
+"""
+
+import asyncio
+import html
+import logging
+import re
+import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from mcp import MCPError, types
+from mcp.server import Server, ServerRequestContext
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
+from rubl402.cashier import Cashier
+from rubl402.config import Settings
+from rubl402.gateway import UPSTREAM_TIMEOUT_S, Gateway
+from rubl402.ledger import Ledger
+from rubl402.prices import load_prices
+from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
+from rubl402.yookassa import McpYooKassa
+
+_log = logging.getLogger(__name__)
+
+WEB_DIR = Path(__file__).parent / "web"
+TOOLS_CACHE_S = 30.0
+LIST_TIMEOUT_S = 15.0
+RETRY_REVERSAL_EVERY_S = 5.0
+CALLS_PER_MINUTE_PER_ACCOUNT = 120
+KEYS_PER_MINUTE = 5
+KEYS_PER_DAY = 20
+TOO_OFTEN = "слишком часто"
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]", "::1")
+
+_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'; form-action 'self'"
+    ),
+}
+
+
+def quiet_http_logs() -> None:
+    """httpx2 и httpcore на INFO пишут адрес запроса; рядом может быть токен."""
+    for name in ("httpx2", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def _public_base(settings: Settings) -> str:
+    host = settings.public_host or "127.0.0.1:8000"
+    name = re.sub(r":[0-9]+$", "", host)
+    return f"{'http' if name in LOCAL_HOSTS else 'https'}://{host}"
+
+
+def render(template: str, values: dict[str, str]) -> str:
+    """Подстановка за один проход с экранированием: значение не разбирается заново."""
+    return re.sub(
+        r"\{\{(\w+)\}\}",
+        lambda m: html.escape(values.get(m.group(1), ""), quote=True),
+        template,
+    )
+
+
+def _setup_lines(base: str, key: str) -> dict[str, str]:
+    url = f"{base}/mcp"
+    return {
+        "claude_code": (
+            f"claude mcp add --transport http rubl402 {url} "
+            f'--header "Authorization: Bearer {key}"'
+        ),
+        "codex": (
+            "[mcp_servers.rubl402]\n"
+            f'url = "{url}"\n'
+            f'http_headers = {{ Authorization = "Bearer {key}" }}'
+        ),
+        "opencode": (
+            '{ "mcp": { "rubl402": { "type": "remote", '
+            f'"url": "{url}", '
+            f'"headers": {{ "Authorization": "Bearer {key}" }} }} }} }}'
+        ),
+    }
+
+
+def _client_host(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
+class _BearerGuard:
+    """Чистая ASGI-middleware: ключ проверяется в каждом запросе к /mcp.
+
+    Сессий нет: украденный идентификатор сессии без ключа бесполезен, а чужой
+    ключ не продолжает чужую сессию. Счёт кладётся в scope["state"].
+    """
+
+    def __init__(self, app, ledger: Ledger) -> None:
+        self._app = app
+        self._ledger = ledger
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/mcp":
+            headers = dict(scope["headers"])
+            account_id = resolve(
+                self._ledger, headers.get(b"authorization", b"").decode("latin-1")
+            )
+            if account_id is None:
+                await self._reply(
+                    scope, receive, send, 401, {"WWW-Authenticate": "Bearer"}
+                )
+                return
+            if scope["method"] in ("GET", "DELETE"):
+                # без сессий GET держал бы бесконечный поток SSE
+                await self._reply(scope, receive, send, 405, {"Allow": "POST"})
+                return
+            scope.setdefault("state", {})["account_id"] = account_id
+        await self._app(scope, receive, send)
+
+    @staticmethod
+    async def _reply(scope, receive, send, status: int, headers: dict) -> None:
+        body = {401: "нужен ключ покупателя", 405: "метод не поддерживается"}[status]
+        response = JSONResponse({"error": body}, status_code=status, headers=headers)
+        await response(scope, receive, send)
+
+
+class _CallLimits:
+    """120 вызовов в минуту на счёт и на адрес (для счетов без зачислений)."""
+
+    def __init__(self, settings: Settings, clock: Callable[[], float]) -> None:
+        self._account = RateLimiter(CALLS_PER_MINUTE_PER_ACCOUNT, 60, clock)
+        self._address = RateLimiter(settings.calls_per_minute_per_address, 60, clock)
+
+    def allow(self, ledger: Ledger, account_id: int, source: str | None) -> bool:
+        if not self._account.allow(("account", account_id)):
+            return False
+        over_address = not ledger.has_credit(account_id) and not self._address.allow(
+            ("address", address_key(source))
+        )
+        if over_address:
+            self._account.refund(("account", account_id))
+            return False
+        return True
+
+
+class _ToolsCache:
+    """Список инструментов на 30 секунд; обновление — одна общая задача."""
+
+    def __init__(self, gateway: Gateway, clock: Callable[[], float]) -> None:
+        self._gateway = gateway
+        self._clock = clock
+        self._tools: list[ToolDef] | None = None
+        self._at: float | None = None
+        self._refresh: asyncio.Task | None = None
+
+    async def get(self) -> list[ToolDef]:
+        now = self._clock()
+        fresh = self._at is not None and now - self._at < TOOLS_CACHE_S
+        if self._tools is not None and fresh:
+            return self._tools
+        if self._refresh is None or self._refresh.done():
+            self._refresh = asyncio.create_task(self._load())
+        # shield: отмена одного ждущего не обрывает обновление для остальных
+        return await asyncio.shield(self._refresh)
+
+    async def _load(self) -> list[ToolDef]:
+        try:
+            async with asyncio.timeout(LIST_TIMEOUT_S):
+                self._tools = await self._gateway.list_tools()
+        except Exception:  # noqa: BLE001 - продавец недоступен: прошлый список или свои
+            if self._tools is None:
+                self._tools = self._gateway.own_tools()
+        finally:
+            self._at = self._clock()  # неудачный запрос тоже обновляет время кеша
+        return self._tools
+
+
+def _to_result(out: CallOutcome) -> types.CallToolResult:
+    content: list[dict] = []
+    if out.text or not out.parts:
+        content.append({"type": "text", "text": out.text})
+    content.extend(out.parts)
+    data: dict = {"content": content, "isError": out.is_error}
+    if out.structured is not None:
+        data["structuredContent"] = out.structured
+    return types.CallToolResult.model_validate(data)
+
+
+def _caller(ctx: ServerRequestContext) -> tuple[int, str | None]:
+    request = ctx.request
+    account_id = (
+        None if request is None else request.scope.get("state", {}).get("account_id")
+    )
+    if account_id is None:
+        raise MCPError(-32001, "нет доступа")
+    return account_id, _client_host(request)
+
+
+async def _retry_loop(gateway: Gateway) -> None:
+    while True:
+        await asyncio.sleep(RETRY_REVERSAL_EVERY_S)
+        try:
+            gateway.retry_reversals()
+        except Exception:  # noqa: BLE001 - фоновая задача не должна умирать
+            _log.warning("повтор отмены списаний упал")
+
+
+def build_app(
+    settings: Settings,
+    *,
+    yookassa=None,
+    upstream=None,
+    llm=None,
+    notifier=None,
+    now: Callable[[], datetime] | None = None,
+    monotonic: Callable[[], float] | None = None,
+    probe_yookassa: bool = False,
+) -> Starlette:
+    quiet_http_logs()
+    clock = monotonic or time.monotonic
+    wall = now or (lambda: datetime.now(UTC))
+    ledger = Ledger(settings.db_path)
+    try:
+        prices = load_prices(settings.prices_path)
+        if upstream is None:
+            if not settings.upstream_url:
+                raise ValueError("UPSTREAM_URL не задан")
+            upstream = McpUpstream(
+                settings.upstream_url,
+                settings.upstream_token or None,
+                timeout=UPSTREAM_TIMEOUT_S,
+            )
+        if yookassa is None:
+            yookassa = McpYooKassa(
+                settings.yookassa_mcp_url,
+                settings.yookassa_mcp_token,
+                ledger,
+                "gateway",
+            )
+        cashier = Cashier(
+            llm,
+            yookassa,
+            ledger,
+            prices,
+            settings.seller_name,
+            clock=clock,
+            topup_mode=settings.topup_mode,
+        )
+        gateway = Gateway(
+            ledger,
+            prices,
+            upstream,
+            cashier,
+            free_per_address=settings.max_concurrent_free_per_address,
+        )
+    except BaseException:
+        ledger.close()
+        raise
+    limits = _CallLimits(settings, clock)
+    tools_cache = _ToolsCache(gateway, clock)
+    keys_minute = RateLimiter(KEYS_PER_MINUTE, 60, clock)
+    keys_day = RateLimiter(KEYS_PER_DAY, 86400, clock)
+    base = _public_base(settings)
+    template = (WEB_DIR / "key.html").read_text(encoding="utf-8")
+    seller = settings.seller_name or "платный MCP-сервер"
+
+    async def on_list_tools(ctx: ServerRequestContext, params) -> types.ListToolsResult:
+        account_id, source = _caller(ctx)
+        if not limits.allow(ledger, account_id, source):
+            raise MCPError(-32000, TOO_OFTEN)
+        return types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name=t.name, description=t.description, input_schema=t.input_schema
+                )
+                for t in await tools_cache.get()
+            ]
+        )
+
+    async def on_call_tool(
+        ctx: ServerRequestContext, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        account_id, source = _caller(ctx)
+        if not limits.allow(ledger, account_id, source):
+            return _to_result(
+                CallOutcome(
+                    f"{TOO_OFTEN}, повторите вызов {params.name} через минуту", True
+                )
+            )
+        out = await gateway.call(
+            account_id, params.name, params.arguments or {}, source=source
+        )
+        return _to_result(out)
+
+    async def index(request: Request) -> Response:
+        values = {"seller": seller, "form_hidden": "", "result_hidden": "hidden"}
+        return HTMLResponse(render(template, values), headers=_HEADERS)
+
+    async def create_key(request: Request) -> Response:
+        address = address_key(_client_host(request))
+        if not keys_minute.allow(address):
+            return _too_many()
+        if not keys_day.allow(address):
+            keys_minute.refund(address)
+            return _too_many()
+        key = new_key()
+        ledger.create_account(hash_key(key))  # в базе только хеш
+        values = {
+            "seller": seller,
+            "form_hidden": "hidden",
+            "result_hidden": "",
+            "key": key,
+            **_setup_lines(base, key),
+        }
+        return HTMLResponse(render(template, values), headers=_HEADERS)
+
+    def _too_many() -> Response:
+        return Response(
+            "Слишком много запросов ключа, попробуйте позже.",
+            status_code=429,
+            headers={**_HEADERS, "Retry-After": "60"},
+            media_type="text/plain; charset=utf-8",
+        )
+
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    if settings.public_host:
+        hosts += [settings.public_host, f"{settings.public_host}:*"]
+        origins += [f"{base}", f"{base}:*"]
+    server = Server("rubl402", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    app = server.streamable_http_app(
+        stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=hosts,
+            allowed_origins=origins,
+        ),
+        custom_starlette_routes=[
+            Route("/", index),
+            Route("/keys", create_key, methods=["POST"]),
+            Mount("/static", app=StaticFiles(directory=WEB_DIR)),
+        ],
+    )
+    app.add_middleware(_BearerGuard, ledger=ledger)
+
+    inner = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        async with inner(application) as state:
+            tasks: list[asyncio.Task] = []
+            try:
+                await _on_start(
+                    settings, ledger, gateway, yookassa, wall, probe_yookassa
+                )
+                tasks.append(asyncio.create_task(_retry_loop(gateway)))
+                yield state
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                # сначала дождаться начатого, потом закрывать базу
+                await cashier.drain()
+                await gateway.drain()
+                ledger.close()
+
+    app.router.lifespan_context = lifespan
+    app.state.ledger = ledger
+    app.state.gateway = gateway
+    app.state.cashier = cashier
+    app.state.notifier = notifier
+    return app
+
+
+async def _on_start(
+    settings: Settings,
+    ledger: Ledger,
+    gateway: Gateway,
+    yookassa,
+    wall: Callable[[], datetime],
+    probe: bool,
+) -> None:
+    # Восстановление здесь, а не в Ledger.__init__: иначе команды revoke и approve
+    # отменяли бы живые списания работающего шлюза.
+    recovered = ledger.recover_open_charges()
+    if recovered:
+        ledger.enqueue_notice(
+            f"После перезапуска отменено открытых списаний: {recovered}. "
+            "Деньги покупателям возвращены."
+        )
+    try:
+        unpriced = await gateway.unpriced_tools()
+    except Exception:  # noqa: BLE001 - недоступный продавец запуску не мешает
+        print("продавец сейчас недоступен: список инструментов проверим позже")
+    else:
+        if unpriced:
+            print(
+                f"у продавца {len(unpriced)} инструментов без цены: "
+                f"{', '.join(unpriced)}"
+            )
+    if probe:
+        try:
+            await yookassa.get_payments_list(wall() - timedelta(hours=1))
+        except Exception:  # noqa: BLE001
+            print("ЮKassa недоступна или токен неверен: платежи могут не работать")

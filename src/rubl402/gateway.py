@@ -12,6 +12,7 @@ import logging
 import time
 from collections import OrderedDict
 
+from rubl402.auth import address_key
 from rubl402.cashier import Settler, TopupUnavailable
 from rubl402.guard import GuardError
 from rubl402.ledger import MAX_TEXT, EventThrottle, InsufficientFunds, Ledger
@@ -30,6 +31,12 @@ MAX_NEEDED_ACCOUNTS = 10000
 EVENT_EVERY_S = 60.0
 NOTICE_EVERY_S = 3600.0
 PART_TYPES = frozenset({"image", "audio", "resource", "resource_link"})
+# Пределы одновременных вызовов продавца. Модульные константы читаются в момент
+# вызова: тесты и владелец меняют их, не пересобирая шлюз.
+MAX_CONCURRENT_UPSTREAM = 64
+MAX_CONCURRENT_PER_ACCOUNT = 8
+MAX_CONCURRENT_FREE_TOTAL = 16  # для счетов без единого зачисления
+MAX_CONCURRENT_FREE_PER_ADDRESS = 4
 
 _log = logging.getLogger(__name__)
 
@@ -59,6 +66,7 @@ class Gateway:
         cashier: Settler,
         *,
         upstream_timeout: float = UPSTREAM_TIMEOUT_S,
+        free_per_address: int | None = None,
     ) -> None:
         self._ledger = ledger
         self._prices = prices
@@ -71,6 +79,13 @@ class Gateway:
         # цена, на которой счёт последним получил «нужна оплата»
         self._needed: OrderedDict[int, int] = OrderedDict()
         self._flights: set[asyncio.Task] = set()
+        self._free_per_address = free_per_address
+        # занятые слоты продавца: всего, по счетам и (для счетов без зачислений) по адресам
+        self._slots_total = 0
+        self._slots_account: dict[int, int] = {}
+        self._slots_free_total = 0
+        self._slots_free_address: dict[str, int] = {}
+        self._unreversed: set[int] = set()
 
     # --- служебное -----------------------------------------------------------
 
@@ -101,6 +116,10 @@ class Gateway:
             self._needed.popitem(last=False)
 
     # --- список инструментов -------------------------------------------------
+
+    def own_tools(self) -> list[ToolDef]:
+        """Свои инструменты шлюза: список, который есть даже без продавца."""
+        return self._own_tools()
 
     def _own_tools(self) -> list[ToolDef]:
         def schema(prop: str | None) -> dict:
@@ -183,10 +202,21 @@ class Gateway:
         if price is None:
             return _error(_NO_TOOL)
         if price == 0:
-            return await self._free_call(account_id, name, arguments)
+            return await self._free_call(account_id, name, arguments, source)
         return await self._paid_call(account_id, name, arguments, price, source)
 
     async def _free_call(
+        self, account_id: int, name: str, arguments: dict, source: str | None
+    ) -> CallOutcome:
+        slot = self._acquire(account_id, source)
+        if slot is None:
+            return self._busy(name)
+        try:
+            return await self._free_call_in_slot(account_id, name, arguments)
+        finally:
+            self._release(slot)
+
+    async def _free_call_in_slot(
         self, account_id: int, name: str, arguments: dict
     ) -> CallOutcome:
         try:
@@ -221,6 +251,12 @@ class Gateway:
                 entry_id = None
         if entry_id is None:
             return self._payment_required(account_id, name, price, status)
+        # слот после charge: оплативший уходит из корзины без зачислений; «занято»
+        # после charge — отмена списания, продавец не вызывался
+        slot = self._acquire(account_id, source)
+        if slot is None:
+            self._reverse(account_id, entry_id)
+            return self._busy(name)
         # С создания задачи вызов продавца принадлежит ей: отмена покупателя её не
         # обрывает, исход (close_charge или reverse) она записывает сама.
         task = asyncio.create_task(
@@ -228,6 +264,8 @@ class Gateway:
         )
         self._flights.add(task)
         task.add_done_callback(self._flights.discard)
+        # слот освобождается по окончании вызова продавца, а не по отмене покупателя
+        task.add_done_callback(lambda _t: self._release(slot))
         # Задача, отменённая до первого шага, тело не выполняет и сама ничего не
         # вернёт: возврат делает обратный вызов (повтор безопасен).
         task.add_done_callback(
@@ -282,6 +320,7 @@ class Gateway:
         try:
             self._ledger.reverse(entry_id)
         except Exception as exc:  # noqa: BLE001
+            self._unreversed.add(entry_id)
             self._event(
                 "reverse_failed",
                 f"не удалось отменить списание {entry_id}: {type(exc).__name__}",
@@ -293,7 +332,79 @@ class Gateway:
                 "останется открытой и откатится при перезапуске шлюза.",
             )
             return False
+        self._unreversed.discard(entry_id)
         return True
+
+    async def drain(self, timeout: float = UPSTREAM_TIMEOUT_S + 5) -> None:
+        """При остановке: дождаться начатых вызовов продавца, затем закрывать базу."""
+        if self._flights:
+            await asyncio.wait(set(self._flights), timeout=timeout)
+
+    def retry_reversals(self) -> int:
+        """Повтор отмен, которые не удались сразу. Возвращает число отменённых.
+
+        Трогает только записи, отмену которых этот процесс уже пробовал: открытое
+        списание идущего вызова чужим не считается.
+        """
+        done = 0
+        for entry_id in sorted(self._unreversed):
+            try:
+                self._ledger.reverse(entry_id)
+            except Exception:  # noqa: BLE001 - попробуем ещё раз через 5 секунд
+                _log.warning("повтор отмены списания %s не удался", entry_id)
+            else:
+                self._unreversed.discard(entry_id)
+                done += 1
+        return done
+
+    # --- слоты продавца ------------------------------------------------------
+
+    def _acquire(self, account_id: int, source: str | None) -> tuple | None:
+        """Слот вызова продавца или None («занято»). Освобождает _release."""
+        if self._slots_total >= MAX_CONCURRENT_UPSTREAM:
+            return None
+        if self._slots_account.get(account_id, 0) >= MAX_CONCURRENT_PER_ACCOUNT:
+            return None
+        free_key = None
+        if not self._ledger.has_credit(account_id):
+            free_key = address_key(source)
+            limit = (
+                MAX_CONCURRENT_FREE_PER_ADDRESS
+                if self._free_per_address is None
+                else self._free_per_address
+            )
+            if (
+                self._slots_free_total >= MAX_CONCURRENT_FREE_TOTAL
+                or self._slots_free_address.get(free_key, 0) >= limit
+            ):
+                return None
+            self._slots_free_total += 1
+            self._slots_free_address[free_key] = (
+                self._slots_free_address.get(free_key, 0) + 1
+            )
+        self._slots_total += 1
+        self._slots_account[account_id] = self._slots_account.get(account_id, 0) + 1
+        return (account_id, free_key)
+
+    def _release(self, slot: tuple) -> None:
+        account_id, free_key = slot
+        self._slots_total -= 1
+        left = self._slots_account.get(account_id, 0) - 1
+        if left > 0:
+            self._slots_account[account_id] = left
+        else:
+            self._slots_account.pop(account_id, None)
+        if free_key is not None:
+            self._slots_free_total -= 1
+            left = self._slots_free_address.get(free_key, 0) - 1
+            if left > 0:
+                self._slots_free_address[free_key] = left
+            else:
+                self._slots_free_address.pop(free_key, None)
+
+    @staticmethod
+    def _busy(name: str) -> CallOutcome:
+        return _error(f"продавец занят, повторите вызов {name}")
 
     def _refusal(self, reversed_ok: bool, name: str, reason: str) -> CallOutcome:
         if reversed_ok:

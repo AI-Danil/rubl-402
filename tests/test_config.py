@@ -104,3 +104,22 @@ def test_topup_mode_rejects_unknown_value(monkeypatch, bad):
     monkeypatch.setenv("RUBL402_TOPUP_MODE", bad)
     with pytest.raises(ValueError, match="RUBL402_TOPUP_MODE"):
         load_settings()
+
+
+def test_address_limits_default_and_env(monkeypatch):
+    s = load_settings()
+    assert s.calls_per_minute_per_address == 120
+    assert s.max_concurrent_free_per_address == 4
+    monkeypatch.setenv("CALLS_PER_MINUTE_PER_ADDRESS", "600")
+    monkeypatch.setenv("MAX_CONCURRENT_FREE_PER_ADDRESS", "16")
+    s = load_settings()
+    assert s.calls_per_minute_per_address == 600
+    assert s.max_concurrent_free_per_address == 16
+
+
+@pytest.mark.parametrize("bad", ["0", "-5", "1.5", "много", "9999999999"])
+def test_address_limits_reject_unsafe_values(monkeypatch, bad):
+    # ноль и отрицательное не означают «без предела»
+    monkeypatch.setenv("CALLS_PER_MINUTE_PER_ADDRESS", bad)
+    with pytest.raises(ValueError, match="CALLS_PER_MINUTE_PER_ADDRESS"):
+        load_settings()

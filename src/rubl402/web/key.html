@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Рубль-402: ключ покупателя</title>
+<style>
+@font-face { font-family: "Medeo Sans"; src: url("/static/fonts/MedeoSansVariable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Medeo Mono"; src: url("/static/fonts/MedeoMonoVariable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+:root { --font-sans: "Medeo Sans", system-ui, sans-serif; --font-mono: "Medeo Mono", ui-monospace, monospace;
+  --ink: #1b1b1f; --muted: #5c5c66; --line: #d9d9e0; --paper: #fafaf7; --accent: #1d4ed8; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-sans); line-height: 1.5; }
+main { max-width: 46rem; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+h1 { font-size: 1.9rem; margin: 0 0 .5rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+p { margin: .5rem 0; }
+.muted { color: var(--muted); }
+button { font: inherit; font-weight: 600; padding: .7rem 1.2rem; border: 0; border-radius: .4rem; background: var(--accent); color: #fff; cursor: pointer; }
+pre, code { font-family: var(--font-mono); }
+pre { background: #fff; border: 1px solid var(--line); border-radius: .4rem; padding: .8rem 1rem; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.key { font-size: 1.05rem; }
+[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+<h1>Рубль-402</h1>
+<p class="muted">Платные инструменты для ИИ-агентов, оплата в рублях. Сервис: {{seller}}.</p>
+
+<section {{form_hidden}}>
+  <p>Ключ нужен агенту, чтобы вызывать платные инструменты. Он бесплатный; платить придётся только за вызовы, и только после пополнения баланса.</p>
+  <form method="post" action="/keys"><button type="submit">Получить ключ</button></form>
+</section>
+
+<section {{result_hidden}}>
+  <h2>Ваш ключ</h2>
+  <p>Ключ показан один раз: сохраните его сейчас, потом он нигде не виден.</p>
+  <pre class="key">{{key}}</pre>
+  <h2>Claude Code</h2>
+  <pre>{{claude_code}}</pre>
+  <h2>Codex</h2>
+  <p class="muted">Файл <code>~/.codex/config.toml</code>:</p>
+  <pre>{{codex}}</pre>
+  <h2>OpenCode</h2>
+  <p class="muted">Файл <code>opencode.json</code>:</p>
+  <pre>{{opencode}}</pre>
+  <p class="muted">Когда агент получит ответ «нужна оплата», он покажет ссылку на оплату. После оплаты повторите тот же вызов.</p>
+</section>
+</main>
+</body>
+</html>

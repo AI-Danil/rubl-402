@@ -701,7 +701,10 @@ async def test_concurrent_calls_never_overspend(gw, ledger, acc_with_10000):
         *(gw.call(acc_with_10000, "search", {}) for _ in range(30))
     )
     paid = sum(1 for r in results if not r.is_error)
-    assert paid == 20 and ledger.balance(acc_with_10000) == 0
+    # сверх MAX_CONCURRENT_PER_ACCOUNT продавец отвечает «занят» без списания,
+    # поэтому оплачено не больше, чем влезает в слоты и в баланс
+    assert 1 <= paid <= 20
+    assert ledger.balance(acc_with_10000) == 10000 - 500 * paid
     assert open_charges(ledger) == []
 
 

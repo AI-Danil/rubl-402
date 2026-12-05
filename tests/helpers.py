@@ -120,3 +120,82 @@ def make_cashier(ledger: Ledger, yk, llm=None, **kw):
 
     kw.setdefault("clock", Clock())
     return Cashier(llm, yk, ledger, kw.pop("prices", make_prices()), "Тест", **kw)
+
+
+# --- сборка сервиса (задача 7) ---
+
+
+def make_settings(tmp_path, **kw):
+    """Настройки для build_app: база и прайс во временной папке, без токенов."""
+    from rubl402.config import Settings
+    from rubl402.prices import save_prices
+
+    prices_path = tmp_path / "prices.json"
+    if not prices_path.exists():
+        save_prices(str(prices_path), make_prices())
+    values = {
+        "db_path": str(tmp_path / "gw.db"),
+        "prices_path": str(prices_path),
+        "upstream_url": "http://127.0.0.1:1/mcp",
+        "yookassa_mcp_token": "tok-1",
+        "seller_name": "Тест",
+    }
+    values.update(kw)
+    return Settings(**values)
+
+
+def mcp_session(app, key, *, client=("127.0.0.1", 5000), host="localhost:8000"):
+    """Настоящий MCP-клиент поверх ASGITransport (lifespan запускает тест сам)."""
+    from contextlib import asynccontextmanager
+
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    @asynccontextmanager
+    async def session():
+        transport = httpx2.ASGITransport(app=app, client=client)
+        async with (
+            httpx2.AsyncClient(
+                transport=transport,
+                base_url=f"http://{host}",
+                headers={"Authorization": f"Bearer {key}"},
+            ) as http,
+            streamable_http_client(url=f"http://{host}/mcp", http_client=http) as (
+                read,
+                write,
+            ),
+            ClientSession(read, write) as s,
+        ):
+            await s.initialize()
+            yield s
+
+    return session()
+
+
+def serve_app(app):
+    """uvicorn на свободном порту; отдаёт базовый адрес http://127.0.0.1:порт."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import uvicorn
+
+    @asynccontextmanager
+    async def running():
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        server = uvicorn.Server(config)
+        task = asyncio.create_task(server.serve())
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    if task.done():
+                        task.result()
+                    await asyncio.sleep(0.01)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            async with asyncio.timeout(20):
+                await task
+
+    return running()

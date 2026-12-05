@@ -1,0 +1,11 @@
+{
+  "tools": {
+    "ping": 0,
+    "company_check": 1500
+  },
+  "packages": [
+    {"id": "p100", "title": "100 ₽", "amount": 10000},
+    {"id": "p300", "title": "300 ₽", "amount": 30000},
+    {"id": "p1000", "title": "1000 ₽", "amount": 100000}
+  ]
+}

@@ -1,7 +1,7 @@
 import pytest
 from helpers import Clock
 
-from rubl402.auth import RateLimiter, address_key
+from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
 
 
 @pytest.mark.parametrize(
@@ -72,3 +72,58 @@ def test_key_count_is_capped_even_if_nothing_expires():
     for i in range(50):
         limiter.allow(f"k{i}")
     assert len(limiter) <= 5
+
+
+# --- ключи покупателей ---
+
+
+def test_new_key_format_and_uniqueness():
+    a, b = new_key(), new_key()
+    assert a != b and a.startswith("r402_") and len(a) >= 40
+
+
+def test_hash_key_is_sha256_hex():
+    h = hash_key("r402_abc")
+    assert len(h) == 64 and int(h, 16) >= 0 and h != "r402_abc"
+    assert hash_key("r402_abc") == h and hash_key("r402_abd") != h
+
+
+def test_resolve_returns_account_for_valid_bearer(ledger):
+    key = new_key()
+    account = ledger.create_account(hash_key(key))
+    assert resolve(ledger, f"Bearer {key}") == account
+    assert resolve(ledger, f"bearer {key}") == account  # схема без учёта регистра
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        None,
+        "",
+        "Bearer",
+        "Bearer ",
+        "Basic abc",
+        "r402_abc",
+        "Bearer  x y",
+        "Token r402_x",
+    ],
+)
+def test_resolve_rejects_bad_headers(ledger, header):
+    ledger.create_account(hash_key("r402_known"))
+    assert resolve(ledger, header) is None
+
+
+def test_resolve_unknown_key_and_revoked_account(ledger):
+    key = new_key()
+    account = ledger.create_account(hash_key(key))
+    assert resolve(ledger, f"Bearer {new_key()}") is None
+    ledger.revoke_account(account)
+    assert resolve(ledger, f"Bearer {key}") is None
+
+
+def test_database_holds_only_the_hash(ledger, tmp_path):
+    key = new_key()
+    ledger.create_account(hash_key(key))
+    ledger.close()
+    raw = b"".join(p.read_bytes() for p in tmp_path.glob("ledger.db*"))
+    assert key.encode() not in raw and hash_key(key).encode() in raw

@@ -26,6 +26,9 @@ class Settings:
     invoices_enabled: bool = False
     # payment — create_payment; invoice — create_invoice (магазин требует чек)
     topup_mode: str = "payment"
+    # пределы на адрес для счетов без зачислений; для демо за общим NAT поднимают
+    calls_per_minute_per_address: int = 120
+    max_concurrent_free_per_address: int = 4
     public_host: str = ""
     audit_interval_seconds: float = 300.0
 
@@ -56,6 +59,12 @@ def _parse_interval(name: str, raw: str) -> float:
     return value
 
 
+def _parse_positive_int(name: str, raw: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) < 1:
+        raise ValueError(f"{name}: ожидается целое число больше нуля")
+    return int(raw)
+
+
 def _parse_bool(name: str, raw: str) -> bool:
     if raw in ("true", "false"):
         return raw == "true"
@@ -79,6 +88,11 @@ def load_settings() -> Settings:
             values[f.name] = _parse_headers(name, raw)
         elif f.name == "audit_interval_seconds":
             values[f.name] = _parse_interval(name, raw)
+        elif f.name in (
+            "calls_per_minute_per_address",
+            "max_concurrent_free_per_address",
+        ):
+            values[f.name] = _parse_positive_int(name, raw)
         elif f.name == "topup_mode":
             if raw not in ("payment", "invoice"):
                 raise ValueError(f"{name}: ожидается payment или invoice")
