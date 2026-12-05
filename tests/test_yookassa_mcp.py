@@ -25,7 +25,7 @@ async def test_all_five_tools_through_real_mcp(ledger):
     fake = FakeYooKassa()
     async with running_server(fake, TOKEN) as url:
         client = McpYooKassa(url, TOKEN, ledger, "test")
-        created = await client.create_payment(30000, "Пополнение")
+        created = await client.create_payment(30000)
         assert created.status == "pending" and created.amount == 30000
         assert created.confirmation_url == f"https://pay.test/{created.id}"
         got = await client.get_payment(created.id)
@@ -41,15 +41,16 @@ async def test_all_five_tools_through_real_mcp(ledger):
         ] == []
         assert [r.id for r in await client.get_refunds_list(since())] == [rid]
     tools = [c["tool"] for c in ledger.mcp_calls()]
-    assert "create_payment" in tools and "get_refunds_list" in tools
+    assert "create_payment" in tools and "get_refunds" in tools
+    assert "get_payments" in tools and "get_payments_list" not in tools
     assert TOKEN not in str(ledger.mcp_calls())
 
 
 async def test_two_pages_and_since_filter(ledger):
     fake = FakeYooKassa()
     for _ in range(130):
-        await fake.create_payment(100, "d")
-    old = await fake.create_payment(100, "старый")
+        await fake.create_payment(100)
+    old = await fake.create_payment(100)
     fake.created_at[old.id] = datetime.now(UTC) - timedelta(days=4)
     async with running_server(fake, TOKEN) as url:
         client = McpYooKassa(url, TOKEN, ledger, "test")
@@ -58,7 +59,7 @@ async def test_two_pages_and_since_filter(ledger):
             len(await client.get_payments_list(datetime.now(UTC) - timedelta(days=10)))
             == 131
         )
-    assert fake.calls["get_payments_list"] == 2 + 2
+    assert fake.calls["get_payments"] == 2 + 2
 
 
 async def test_extra_argument_is_rejected_by_server(ledger):
@@ -95,7 +96,7 @@ async def test_error_after_create_is_unknown_outcome_not_rejection(ledger):
     async with running_server(fake, TOKEN) as url:
         client = McpYooKassa(url, TOKEN, ledger, "test")
         with pytest.raises(YooKassaBadReply):
-            await client.create_payment(10000, "d")
+            await client.create_payment(10000)
     assert len(fake.payments) == 1  # внешний объект есть, повторять создание нельзя
 
 
@@ -135,3 +136,69 @@ def _validation_error():
     except Exception as exc:  # noqa: BLE001
         return exc
     raise AssertionError
+
+
+async def test_receipt_refusal_is_definite_and_typed(ledger):
+    fake = FakeYooKassa()
+    fake.receipt_required = True  # как тестовый магазин хакатона
+    async with running_server(fake, TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        with pytest.raises(yookassa.ReceiptRequired) as exc:
+            await client.create_payment(10000)
+    assert isinstance(exc.value, yookassa.CreateRejected)
+    assert exc.value.code == "invalid_request" and exc.value.param == "receipt"
+    assert fake.payments == {}  # отказ до создания: внешнего платежа нет
+
+
+async def test_error_content_is_code_description_param(ledger):
+    async with running_server(FakeYooKassa(), TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        with pytest.raises(yookassa.ToolError) as exc:
+            await client.get_payment("2f000009-000f-5000-8000-1db1a0a0a0a0")
+    assert exc.value.code == "not_found" and exc.value.param == "payment_id"
+    assert exc.value.description
+
+
+async def test_refunds_forbidden_is_typed(ledger):
+    fake = FakeYooKassa()
+    fake.refunds_forbidden = True
+    async with running_server(fake, TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        with pytest.raises(yookassa.YooKassaForbidden):
+            await client.get_refunds_list(since())
+    assert ledger.mcp_calls()[0]["ok"] is False
+
+
+async def test_invoice_roundtrip_through_real_mcp(ledger):
+    fake = FakeYooKassa()
+    cart = [{"description": "300 ₽", "price": 30000, "quantity": 1}]
+    async with running_server(fake, TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        inv = await client.create_invoice(
+            30000, "Пополнение", cart, datetime.now(UTC) + timedelta(days=7)
+        )
+        assert len(inv.id) == 39 and inv.id.startswith("in-")
+        assert inv.status == "pending" and inv.payment_id is None
+        assert inv.url and inv.url.startswith("https://")
+        pid = fake.pay_invoice(inv.id)
+        got = await client.get_invoice(inv.id)
+        assert got.payment_id == pid and len(pid) == 36
+        paid = await client.get_payment(pid)
+        assert paid.status == "succeeded" and paid.amount == 30000
+        with pytest.raises(YooKassaError):
+            await client.get_invoice("in-неизвестный")
+    assert inv.url not in str(ledger.mcp_calls())
+    assert TOKEN not in str(ledger.mcp_calls())
+
+
+async def test_server_rejects_unknown_tool_names(ledger):
+    async with running_server(FakeYooKassa(), TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        with pytest.raises(YooKassaError):
+            await client._call("get_payments_list", {})
+        with pytest.raises(YooKassaError):
+            # у живого create_payment аргумента description нет
+            await client._call(
+                "create_payment",
+                {"amount": {"value": "1.00", "currency": "RUB"}, "description": "d"},
+            )

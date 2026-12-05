@@ -13,26 +13,43 @@ from rubl402.yookassa import (
     CURSOR_FIELD,
     LIST_FIELD,
     MAX_DESCRIPTION,
+    InvoiceInfo,
     PaymentInfo,
+    ReceiptRequired,
     RefundInfo,
-    YooKassaError,
+    ToolError,
+    YooKassaForbidden,
     YooKassaUnavailable,
 )
 
 
+def _uuid_like(seq: int) -> str:
+    """36 знаков, как идентификатор платежа живого сервера."""
+    return f"{seq:08d}-000f-5000-8000-1db1a0a0a0a0"
+
+
 class FakeYooKassa:
-    """Реализует протокол YooKassa; хранит платежи и возвраты, отдаёт копии."""
+    """Реализует протокол YooKassa; хранит платежи, счета и возвраты, отдаёт копии.
+
+    Включаемые флаги повторяют тестовый магазин хакатона (по умолчанию выключены):
+    receipt_required — create_payment отказывает «Receipt is missing or illegal»;
+    refunds_forbidden — get_refund(s) отвечают «forbidden».
+    """
 
     def __init__(self) -> None:
         self.payments: dict[str, PaymentInfo] = {}
         self.refunds: dict[str, RefundInfo] = {}
+        self.invoices: dict[str, InvoiceInfo] = {}
+        self.invoice_amounts: dict[str, int] = {}
         self.created_at: dict[str, datetime] = {}
         self.calls: dict[str, int] = {}
         self.down = False
         self.fail_create: Exception | None = None
         self.reply_id_override: str | None = None
-        self.lose_create_reply = False  # платёж создан, ответ потерян
+        self.lose_create_reply = False  # платёж или счёт создан, ответ потерян
         self.fail_lists = False
+        self.receipt_required = False
+        self.refunds_forbidden = False
         self.last_skipped = 0
         self.last_skipped_ids: list[str] = []
         self._hidden: set[str] = set()
@@ -45,22 +62,20 @@ class FakeYooKassa:
 
     # -- протокол --
 
-    async def create_payment(self, amount: int, description: str) -> PaymentInfo:
+    async def create_payment(self, amount: int) -> PaymentInfo:
         self._count("create_payment")
         if type(amount) is not int or amount <= 0:
             raise ValueError("сумма платежа должна быть больше нуля")
-        if (
-            not isinstance(description, str)
-            or not description
-            or len(description) > MAX_DESCRIPTION
-        ):
-            raise ValueError("описание платежа: от 1 до 128 символов")
+        if self.receipt_required:
+            raise ReceiptRequired(
+                "invalid_request", "Receipt is missing or illegal", "receipt"
+            )
         if self.fail_create is not None:
             raise self.fail_create
         self._seq += 1
-        payment_id = f"pay-{self._seq}"
+        payment_id = _uuid_like(self._seq)
         info = PaymentInfo(
-            payment_id, "pending", amount, f"https://pay.test/{payment_id}", description
+            payment_id, "pending", amount, f"https://pay.test/{payment_id}", ""
         )
         self.payments[payment_id] = info
         self.created_at[payment_id] = datetime.now(UTC)
@@ -71,16 +86,52 @@ class FakeYooKassa:
     async def get_payment(self, payment_id: str) -> PaymentInfo:
         self._count("get_payment")
         if payment_id not in self.payments:
-            raise YooKassaError("платёж не найден")
+            raise ToolError("not_found", "Incorrect payment_id", "payment_id")
         info = replace(self.payments[payment_id])
         if self.reply_id_override is not None:
             info.id = self.reply_id_override
         return info
 
+    async def create_invoice(
+        self, amount: int, description: str, cart: list[dict], expires_at: datetime
+    ) -> InvoiceInfo:
+        self._count("create_invoice")
+        if type(amount) is not int or amount <= 0:
+            raise ValueError("сумма счёта должна быть больше нуля")
+        if (
+            not isinstance(description, str)
+            or not description
+            or len(description) > MAX_DESCRIPTION
+        ):
+            raise ValueError("описание счёта: от 1 до 128 символов")
+        if expires_at.tzinfo is None:
+            raise ValueError("expires_at должен быть с часовым поясом")
+        if not cart or sum(i["price"] * i["quantity"] for i in cart) != amount:
+            raise ValueError("корзина не сходится с суммой счёта")
+        if self.fail_create is not None:
+            raise self.fail_create
+        self._seq += 1
+        invoice_id = f"in-{_uuid_like(self._seq)}"
+        info = InvoiceInfo(
+            invoice_id, "pending", amount, f"https://pay.test/{invoice_id}", None
+        )
+        self.invoices[invoice_id] = info
+        self.invoice_amounts[invoice_id] = amount
+        self.created_at[invoice_id] = datetime.now(UTC)
+        if self.lose_create_reply:
+            raise YooKassaUnavailable("ответ на создание потерян")
+        return replace(info)
+
+    async def get_invoice(self, invoice_id: str) -> InvoiceInfo:
+        self._count("get_invoice")
+        if invoice_id not in self.invoices:
+            raise ToolError("not_found", "Incorrect invoice_id", "invoice_id")
+        return replace(self.invoices[invoice_id])
+
     async def get_payments_list(
         self, since: datetime, status: str | None = None
     ) -> list[PaymentInfo]:
-        self._count("get_payments_list")
+        self._count("get_payments")
         if self.fail_lists:
             raise YooKassaUnavailable("список недоступен")
         result: list[PaymentInfo] = []
@@ -96,12 +147,16 @@ class FakeYooKassa:
 
     async def get_refund(self, refund_id: str) -> RefundInfo:
         self._count("get_refund")
+        if self.refunds_forbidden:
+            raise YooKassaForbidden("forbidden", "Transaction forbidden")
         if refund_id not in self.refunds:
-            raise YooKassaError("возврат не найден")
+            raise ToolError("not_found", "Incorrect refund_id", "refund_id")
         return replace(self.refunds[refund_id])
 
     async def get_refunds_list(self, since: datetime) -> list[RefundInfo]:
-        self._count("get_refunds_list")
+        self._count("get_refunds")
+        if self.refunds_forbidden:
+            raise YooKassaForbidden("forbidden", "Transaction forbidden")
         if self.fail_lists:
             raise YooKassaUnavailable("список недоступен")
         result: list[RefundInfo] = []
@@ -175,6 +230,30 @@ class FakeYooKassa:
             raise ValueError(f"платёж в статусе {info.status}: отменить нельзя")
         info.status = "canceled"
 
+    def pay_invoice(self, invoice_id: str, amount: int | None = None) -> str:
+        """Человек оплатил счёт: появляется платёж, у счёта — payment_details."""
+        inv = self.invoices[invoice_id]
+        if inv.status != "pending":
+            raise ValueError(f"счёт в статусе {inv.status}: оплатить нельзя")
+        self._seq += 1
+        payment_id = _uuid_like(self._seq)
+        paid = self.invoice_amounts[invoice_id] if amount is None else amount
+        self.payments[payment_id] = PaymentInfo(
+            payment_id, "succeeded", paid, None, "Заказ"
+        )
+        self.created_at[payment_id] = datetime.now(UTC)
+        inv.status = "succeeded"
+        inv.payment_id = payment_id
+        return payment_id
+
+    def cancel_invoice(self, invoice_id: str) -> None:
+        if invoice_id not in self.invoices:
+            raise ValueError("нет такого счёта")
+        inv = self.invoices[invoice_id]
+        if inv.status != "pending":
+            raise ValueError(f"счёт в статусе {inv.status}: отменить нельзя")
+        inv.status = "canceled"
+
     def refund(self, payment_id: str, amount: int, status: str = "succeeded") -> str:
         info = self.payments[payment_id]
         if info.status != "succeeded":
@@ -189,7 +268,7 @@ class FakeYooKassa:
         if already + amount > info.amount:
             raise ValueError("возврат больше остатка платежа")
         self._seq += 1
-        refund_id = f"ref-{self._seq}"
+        refund_id = _uuid_like(self._seq)
         self.refunds[refund_id] = RefundInfo(refund_id, payment_id, status, amount)
         self.created_at[refund_id] = datetime.now(UTC)
         return refund_id
@@ -208,6 +287,27 @@ class FakeYooKassa:
         if info.confirmation_url:
             raw["confirmation_url"] = info.confirmation_url
         return copy.deepcopy(raw)
+
+    def _raw_invoice(self, invoice_id: str) -> dict:
+        """Форма живого ответа: id, status, amount, url, description, expires_at."""
+        info = self.invoices[invoice_id]
+        raw: dict = {
+            "id": info.id,
+            "status": info.status,
+            "amount": {
+                "value": to_value(self.invoice_amounts[invoice_id]),
+                "currency": "RUB",
+            },
+            "url": info.url,
+            "description": "счёт",
+            "expires_at": self.created_at[invoice_id].isoformat(),
+        }
+        if info.payment_id is not None:
+            raw["payment_details"] = {
+                "id": info.payment_id,
+                "status": self.payments[info.payment_id].status,
+            }
+        return raw
 
     def _raw_refund(self, refund_id: str) -> dict:
         info = self.refunds[refund_id]

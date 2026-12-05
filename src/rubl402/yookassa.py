@@ -1,7 +1,8 @@
-"""Клиент MCP ЮKassa: пять инструментов, которыми пользуются Кассир и Ревизор.
+"""Клиент MCP ЮKassa: семь инструментов, которыми пользуются Кассир и Ревизор.
 
-Имена полей ответа ниже — ДОПУЩЕНИЯ: пробы на живом токене ещё не было
-(docs/superpowers/probe-notes.md, проба 1). Менять только здесь.
+Формы ответов проверены на живом тестовом магазине (проба 6 декабря). Успех —
+structuredContent; ошибка — isError и массив текстов [код, описание, параметр].
+Менять только здесь.
 """
 
 import asyncio
@@ -24,14 +25,19 @@ from rubl402.money import to_kopecks, to_value
 for _name in ("httpx2", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
-# --- допущения о форме ответов (проба 1) ------------------------------------
-ARG_SINCE = "created_at_gte"  # допущение: фильтр по дате создания
-ARG_CURSOR = "next_cursor"  # допущение: курсор передаётся под тем же именем
-LIST_FIELD = "items"  # допущение: поле со списком в ответе get_*_list
-CURSOR_FIELD = "next_cursor"  # допущение: курсор следующей страницы в ответе
-URL_FIELD = "confirmation_url"  # допущение: плоско или внутри "confirmation"
+# --- форма ответов живого сервера -------------------------------------------
+TOOL_PAYMENTS = "get_payments"  # не get_payments_list
+TOOL_REFUNDS = "get_refunds"  # не get_refunds_list
+ARG_SINCE = "created_at_gte"  # фильтр по дате создания
+ARG_CURSOR = "next_cursor"  # курсор передаётся под тем же именем
+LIST_FIELD = "items"  # поле со списком в ответе get_payments / get_refunds
+CURSOR_FIELD = "next_cursor"  # курсор следующей страницы в ответе
+URL_FIELD = "confirmation_url"  # плоско; запасной вариант — внутри "confirmation"
 URL_PARENT = "confirmation"
-DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.000Z"  # допущение: ISO 8601 с «Z»
+INVOICE_URL_FIELD = "url"  # страница оплаты счёта
+DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.000Z"  # ISO 8601 с «Z»
+# Коды ошибок живого сервера, после которых платёж или счёт точно не создан.
+DEFINITE_REFUSALS = frozenset({"invalid_request", "forbidden"})
 # -----------------------------------------------------------------------------
 
 YOOKASSA_TIMEOUT_S = 30
@@ -63,6 +69,15 @@ class RefundInfo:
     amount: int
 
 
+@dataclass
+class InvoiceInfo:
+    id: str
+    status: str
+    amount: int | None
+    url: str | None
+    payment_id: str | None  # из payment_details.id, появляется после оплаты
+
+
 class YooKassaUnavailable(Exception):
     """Сеть, таймаут, ошибка протокола. На create_* исход НЕИЗВЕСТЕН: повторять нельзя."""
 
@@ -83,13 +98,37 @@ class YooKassaBadReply(YooKassaError):
     """Ответ пришёл, но не разобрался: на создании это «неизвестно, создан ли»."""
 
 
-class _ToolIsError(YooKassaError):
-    """Инструмент вернул is_error; на создании превращается в YooKassaBadReply."""
+class ToolError(YooKassaError):
+    """Инструмент вернул isError: content = [код, описание, параметр]."""
+
+    def __init__(self, code: str, description: str = "", param: str | None = None):
+        self.code = code
+        self.description = description
+        self.param = param
+        super().__init__(f"{code}: {description}" + (f" ({param})" if param else ""))
+
+
+class YooKassaForbidden(ToolError):
+    """«forbidden»: например, get_refunds в тестовом магазине хакатона."""
+
+
+class ReceiptRequired(CreateRejected):
+    """Магазин требует чек, а передать его через MCP нельзя; платёж не создан."""
+
+    def __init__(self, code: str, description: str = "", param: str | None = None):
+        self.code = code
+        self.description = description
+        self.param = param
+        super().__init__(f"{code}: {description}" + (f" ({param})" if param else ""))
 
 
 class YooKassa(Protocol):
-    async def create_payment(self, amount: int, description: str) -> PaymentInfo: ...
+    async def create_payment(self, amount: int) -> PaymentInfo: ...
     async def get_payment(self, payment_id: str) -> PaymentInfo: ...
+    async def create_invoice(
+        self, amount: int, description: str, cart: list[dict], expires_at: datetime
+    ) -> InvoiceInfo: ...
+    async def get_invoice(self, invoice_id: str) -> InvoiceInfo: ...
     async def get_payments_list(
         self, since: datetime, status: str | None = None
     ) -> list[PaymentInfo]: ...
@@ -142,6 +181,27 @@ def parse_payment(
         amount=_read_amount(raw, default_amount),
         confirmation_url=_read_url(raw),
         description=description,
+    )
+
+
+def parse_invoice(raw: object) -> InvoiceInfo:
+    """Счёт: id, status, url (+ amount); после оплаты — payment_details{id, status}."""
+    if not isinstance(raw, dict):
+        raise YooKassaBadReply("счёт в ответе не объект")
+    amount = _read_amount(raw, None) if raw.get("amount") is not None else None
+    url = raw.get(INVOICE_URL_FIELD)
+    payment_id = None
+    details = raw.get("payment_details")
+    if details is not None:
+        if not isinstance(details, dict):
+            raise YooKassaBadReply("payment_details счёта не объект")
+        payment_id = _need_str(details, "id")
+    return InvoiceInfo(
+        id=_need_str(raw, "id"),
+        status=_need_str(raw, "status"),
+        amount=amount,
+        url=url if isinstance(url, str) and url.startswith("https://") else None,
+        payment_id=payment_id,
     )
 
 
@@ -203,6 +263,15 @@ class McpYooKassa:
                 "не удалось записать вызов MCP в журнал"
             )
 
+    def _tool_error(self, parts: list[str]) -> ToolError:
+        """isError: [код, описание, параметр]; токен вырезается, длина ограничена."""
+        clean = [self._redact(p)[:_LOG_TEXT] for p in parts]
+        code = clean[0] if clean else ""
+        description = clean[1] if len(clean) > 1 else ""
+        param = clean[2] if len(clean) > 2 else None
+        kind = YooKassaForbidden if code == "forbidden" else ToolError
+        return kind(code, description, param)
+
     async def _sdk_call(self, name: str, args: dict) -> dict:
         failure: Exception | None = None
         result = None
@@ -232,11 +301,12 @@ class McpYooKassa:
                 f"вызов {name} не удался: {self._safe(failure)}"
             ) from None
         # is_error разбирается вне блока транспорта: внутри он завернулся бы в группу
-        text = "".join(getattr(part, "text", "") for part in result.content)
+        parts = [getattr(part, "text", "") for part in result.content]
         if result.is_error:
-            raise _ToolIsError(f"инструмент {name} вернул ошибку: {text}")
+            raise self._tool_error(parts)
         if isinstance(result.structured_content, dict):
             return result.structured_content
+        text = "".join(parts)
         try:
             data = json.loads(text)
         except ValueError:
@@ -287,7 +357,40 @@ class McpYooKassa:
 
     # -- платежи --
 
-    async def create_payment(self, amount: int, description: str) -> PaymentInfo:
+    @staticmethod
+    def _refusal(exc: ToolError) -> YooKassaError:
+        """isError после отправки создания.
+
+        Только коды живого сервера «invalid_request» и «forbidden» — отказ до
+        создания (ЮKassa проверяет запрос раньше, чем создаёт объект). Любой
+        другой код — исход неизвестен: объект мог появиться.
+        """
+        if exc.code in DEFINITE_REFUSALS:
+            if exc.param == "receipt":
+                return ReceiptRequired(exc.code, exc.description, exc.param)
+            return CreateRejected(str(exc))
+        return YooKassaBadReply(str(exc))
+
+    async def create_payment(self, amount: int) -> PaymentInfo:
+        # У живого create_payment аргумента description нет: только сумма.
+        if type(amount) is not int or amount <= 0:
+            raise CreateRejected("сумма должна быть целым числом копеек больше нуля")
+        args = {"amount": {"value": to_value(amount), "currency": "RUB"}}
+
+        async def work() -> PaymentInfo:
+            try:
+                raw = await self._call("create_payment", args)
+            except ToolError as exc:
+                raise self._refusal(exc) from None
+            return parse_payment(raw, default_amount=amount)
+
+        return await self._observed(
+            "create_payment", args, work, lambda p: f"ok id={p.id} status={p.status}"
+        )
+
+    async def create_invoice(
+        self, amount: int, description: str, cart: list[dict], expires_at: datetime
+    ) -> InvoiceInfo:
         if type(amount) is not int or amount <= 0:
             raise CreateRejected("сумма должна быть целым числом копеек больше нуля")
         if (
@@ -298,23 +401,71 @@ class McpYooKassa:
             raise CreateRejected(
                 f"описание должно быть от 1 до {MAX_DESCRIPTION} символов"
             )
+        if expires_at.tzinfo is None:
+            raise ValueError("expires_at должен быть с часовым поясом")
+        if not isinstance(cart, list) or not cart:
+            raise CreateRejected("корзина счёта пуста")
+        items = []
+        total = 0
+        for item in cart:
+            title, price, quantity = (
+                item.get("description"),
+                item.get("price"),
+                item.get("quantity"),
+            )
+            if (
+                not isinstance(title, str)
+                or not title
+                or len(title) > MAX_DESCRIPTION
+                or type(price) is not int
+                or price <= 0
+                or type(quantity) is not int
+                or quantity < 1
+            ):
+                raise CreateRejected("позиция корзины задана неверно")
+            total += price * quantity
+            items.append(
+                {
+                    "description": title,
+                    "price": {"value": to_value(price), "currency": "RUB"},
+                    "quantity": quantity,
+                }
+            )
+        if total != amount:
+            raise CreateRejected("сумма счёта не равна сумме корзины")
         args = {
             "amount": {"value": to_value(amount), "currency": "RUB"},
+            "cart": items,
+            "expires_at": expires_at.astimezone(UTC).strftime(DATE_FORMAT),
             "description": description,
         }
 
-        async def work() -> PaymentInfo:
+        async def work() -> InvoiceInfo:
             try:
-                raw = await self._call("create_payment", args)
-            except _ToolIsError as exc:
-                # после отправки общий is_error — исход неизвестен, а не «отклонено»
-                raise YooKassaBadReply(str(exc)) from None
-            return parse_payment(
-                raw, default_amount=amount, default_description=description
-            )
+                raw = await self._call("create_invoice", args)
+            except ToolError as exc:
+                raise self._refusal(exc) from None
+            return parse_invoice(raw)
+
+        # адрес оплаты в журнал вызовов не пишем
+        return await self._observed(
+            "create_invoice", args, work, lambda i: f"ok id={i.id} status={i.status}"
+        )
+
+    async def get_invoice(self, invoice_id: str) -> InvoiceInfo:
+        args = {"id": invoice_id}
+
+        async def work() -> InvoiceInfo:
+            info = parse_invoice(await self._call("get_invoice", args))
+            if info.id != invoice_id:
+                raise YooKassaError("ЮKassa ответила другим счётом")
+            return info
 
         return await self._observed(
-            "create_payment", args, work, lambda p: f"ok id={p.id} status={p.status}"
+            "get_invoice",
+            args,
+            work,
+            lambda i: f"ok status={i.status} paid={i.payment_id is not None}",
         )
 
     async def get_payment(self, payment_id: str) -> PaymentInfo:
@@ -408,12 +559,10 @@ class McpYooKassa:
         args = self._since_args(since)
         if status is not None:
             args["status"] = status
-        return await self._list("get_payments_list", args, parse_payment)
+        return await self._list(TOOL_PAYMENTS, args, parse_payment)
 
     async def get_refunds_list(self, since: datetime) -> list[RefundInfo]:
-        return await self._list(
-            "get_refunds_list", self._since_args(since), parse_refund
-        )
+        return await self._list(TOOL_REFUNDS, self._since_args(since), parse_refund)
 
 
 async def _demo() -> None:
@@ -425,8 +574,8 @@ async def _demo() -> None:
         client = McpYooKassa(
             settings.yookassa_mcp_url, settings.yookassa_mcp_token, ledger, "manual"
         )
-        info = await client.create_payment(10000, "Рубль-402: проверка")
-        print(info.confirmation_url)
+        info = await client.create_payment(10000)
+        print(info.id, info.status)  # ссылку на оплату не печатаем
     finally:
         ledger.close()
 

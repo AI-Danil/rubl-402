@@ -1,6 +1,8 @@
-"""Поддельный MCP-сервер ЮKassa: пять инструментов поверх FakeYooKassa.page.
+"""Поддельный MCP-сервер ЮKassa: семь инструментов поверх FakeYooKassa.
 
-Строгий, как настоящий: отвергает лишние аргументы и неверный токен.
+Строгий, как живой: отвергает лишние аргументы и неверный токен; успех —
+structuredContent и тот же JSON текстом; ошибка — isError и массив текстов
+[код, описание, параметр].
 """
 
 import asyncio
@@ -19,22 +21,33 @@ from rubl402.yookassa import (
     ARG_CURSOR,
     ARG_SINCE,
     DATE_FORMAT,
+    TOOL_PAYMENTS,
+    TOOL_REFUNDS,
+    ReceiptRequired,
+    ToolError,
     YooKassaError,
     YooKassaUnavailable,
 )
 
 _STRING = {"type": "string"}
 _SCHEMAS: dict[str, dict] = {
-    "create_payment": {"amount": {"type": "object"}, "description": _STRING},
+    "create_payment": {"amount": {"type": "object"}},
     "get_payment": {"id": _STRING},
-    "get_payments_list": {
+    "create_invoice": {
+        "amount": {"type": "object"},
+        "cart": {"type": "array"},
+        "expires_at": _STRING,
+        "description": _STRING,
+    },
+    "get_invoice": {"id": _STRING},
+    TOOL_PAYMENTS: {
         ARG_SINCE: _STRING,
         "status": _STRING,
         "limit": {"type": "integer"},
         ARG_CURSOR: _STRING,
     },
     "get_refund": {"id": _STRING},
-    "get_refunds_list": {
+    TOOL_REFUNDS: {
         ARG_SINCE: _STRING,
         "status": _STRING,
         "limit": {"type": "integer"},
@@ -43,13 +56,23 @@ _SCHEMAS: dict[str, dict] = {
 }
 
 
-def _text(data: object, *, error: bool = False) -> types.CallToolResult:
-    body = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
-    structured = data if isinstance(data, dict) else None
+def _ok(data: dict) -> types.CallToolResult:
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=body)],
-        structured_content=structured,
-        is_error=error,
+        content=[
+            types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
+        ],
+        structured_content=data,
+        is_error=False,
+    )
+
+
+def _error(
+    code: str, description: str, param: str | None = None
+) -> types.CallToolResult:
+    texts = [code, description] + ([param] if param else [])
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=t) for t in texts],
+        is_error=True,
     )
 
 
@@ -76,14 +99,19 @@ def build_app(fake: FakeYooKassa, token: str):
         name, args = params.name, dict(params.arguments or {})
         allowed = _SCHEMAS.get(name)
         if allowed is None:
-            return _text(f"неизвестный инструмент {name}", error=True)
+            return _error("invalid_request", f"неизвестный инструмент {name}")
         extra = set(args) - set(allowed)
         if extra:
-            return _text(f"лишние аргументы: {sorted(extra)}", error=True)
+            return _error("invalid_request", f"лишние аргументы: {sorted(extra)}")
         try:
-            return _text(await _dispatch(fake, name, args))
-        except (YooKassaError, YooKassaUnavailable, ValueError, KeyError) as exc:
-            return _text(f"{type(exc).__name__}: {exc}", error=True)
+            return _ok(await _dispatch(fake, name, args))
+        except (ToolError, ReceiptRequired) as exc:
+            return _error(exc.code, exc.description, exc.param)
+        except (ValueError, KeyError) as exc:
+            return _error("invalid_request", f"{type(exc).__name__}: {exc}")
+        except (YooKassaError, YooKassaUnavailable) as exc:
+            # платёж мог быть создан, а ответ потерян: код не из отказов до создания
+            return _error("internal_error", f"{type(exc).__name__}: {exc}")
 
     server = Server("fake-yookassa", on_list_tools=list_tools, on_call_tool=call_tool)
     inner = server.streamable_http_app()
@@ -104,23 +132,40 @@ def build_app(fake: FakeYooKassa, token: str):
 
 async def _dispatch(fake: FakeYooKassa, name: str, args: dict) -> dict:
     if name == "create_payment":
-        amount = args["amount"]
-        info = await fake.create_payment(
-            to_kopecks(amount["value"]), args["description"]
-        )
+        info = await fake.create_payment(to_kopecks(args["amount"]["value"]))
         return fake._raw_payment(info.id)
     if name == "get_payment":
         info = await fake.get_payment(args["id"])
         raw = fake._raw_payment(args["id"])
         raw["id"] = info.id
         return raw
+    if name == "create_invoice":
+        cart = [
+            {
+                "description": item["description"],
+                "price": to_kopecks(item["price"]["value"]),
+                "quantity": item["quantity"],
+            }
+            for item in args["cart"]
+        ]
+        expires = datetime.strptime(args["expires_at"], DATE_FORMAT).replace(tzinfo=UTC)
+        info = await fake.create_invoice(
+            to_kopecks(args["amount"]["value"]),
+            args.get("description", ""),
+            cart,
+            expires,
+        )
+        return fake._raw_invoice(info.id)
+    if name == "get_invoice":
+        info = await fake.get_invoice(args["id"])
+        return fake._raw_invoice(info.id)
     if name == "get_refund":
         await fake.get_refund(args["id"])
         return fake._raw_refund(args["id"])
-    kind = "payments" if name == "get_payments_list" else "refunds"
-    fake.calls[name] = fake.calls.get(name, 0) + 1
-    if fake.down or fake.fail_lists:
-        raise YooKassaUnavailable("список недоступен")
+    kind = "payments" if name == TOOL_PAYMENTS else "refunds"
+    await (fake.get_payments_list if kind == "payments" else fake.get_refunds_list)(
+        datetime.now(UTC)
+    )  # счётчики, down/forbidden/fail_lists — по общему правилу заглушки
     since = datetime.strptime(args[ARG_SINCE], DATE_FORMAT).replace(tzinfo=UTC)
     return fake.page(
         kind,

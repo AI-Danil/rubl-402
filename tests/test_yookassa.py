@@ -11,18 +11,24 @@ from rubl402 import yookassa
 from rubl402.yookassa import (
     MAX_PAGES,
     CreateRejected,
+    InvoiceInfo,
     McpYooKassa,
     PaymentInfo,
+    ReceiptRequired,
     RefundInfo,
     YooKassaBadReply,
     YooKassaError,
+    YooKassaForbidden,
     YooKassaListTooSlow,
     YooKassaUnavailable,
+    parse_invoice,
     parse_payment,
     parse_refund,
 )
 
 TOKEN = "tok-1"
+PAYMENT_ID = "2f000001-000f-5000-8000-1db1a0a0a0a0"  # 36 знаков, как у живого сервера
+INVOICE_ID = "in-2f000002-000f-5000-8000-1db1a0a0a0a0"  # 39 знаков с префиксом in-
 
 
 def raw_payment(pid="p1", status="pending", value="300.00", **extra):
@@ -338,36 +344,164 @@ async def test_create_payment_sends_exact_arguments(ledger):
     call = scripted(
         [{"id": "p9", "status": "pending", "confirmation_url": "https://pay/p9"}]
     )
-    info = await make_client(ledger, call).create_payment(30000, "Пополнение")
+    info = await make_client(ledger, call).create_payment(30000)
+    # у живого create_payment аргумента description нет
     assert call.calls == [
-        (
-            "create_payment",
-            {
-                "amount": {"value": "300.00", "currency": "RUB"},
-                "description": "Пополнение",
-            },
-        )
+        ("create_payment", {"amount": {"value": "300.00", "currency": "RUB"}})
     ]
-    assert info == PaymentInfo("p9", "pending", 30000, "https://pay/p9", "Пополнение")
+    assert info == PaymentInfo("p9", "pending", 30000, "https://pay/p9", "")
 
 
-@pytest.mark.parametrize(
-    "amount,description",
-    [(0, "d"), (-1, "d"), (5.0, "d"), (True, "d"), (100, ""), (100, "я" * 129)],
-)
-async def test_create_payment_rejects_before_sending(ledger, amount, description):
+@pytest.mark.parametrize("amount", [0, -1, 5.0, True])
+async def test_create_payment_rejects_before_sending(ledger, amount):
     call = scripted([])
     with pytest.raises(CreateRejected):
-        await make_client(ledger, call).create_payment(amount, description)
+        await make_client(ledger, call).create_payment(amount)
     assert call.calls == []
 
 
 async def test_create_with_bad_reply_is_not_rejection(ledger):
     with pytest.raises(YooKassaBadReply) as exc:
-        await make_client(ledger, scripted([{"status": "pending"}])).create_payment(
-            100, "d"
+        await make_client(ledger, scripted([{"status": "pending"}])).create_payment(100)
+    assert not isinstance(exc.value, CreateRejected)
+
+
+async def test_tool_names_are_the_live_ones(ledger):
+    call = scripted([{"items": []}, {"items": []}])
+    client = make_client(ledger, call)
+    await client.get_payments_list(since())
+    await client.get_refunds_list(since())
+    assert [name for name, _ in call.calls] == ["get_payments", "get_refunds"]
+
+
+def raw_invoice(iid=INVOICE_ID, status="pending", **extra):
+    return {
+        "id": iid,
+        "status": status,
+        "amount": {"value": "300.00", "currency": "RUB"},
+        "url": "https://pay.test/invoice",
+        "description": "d",
+        "expires_at": "2026-12-13T09:00:00.000Z",
+        **extra,
+    }
+
+
+def test_parse_invoice_live_shape():
+    info = parse_invoice(raw_invoice())
+    assert info == InvoiceInfo(
+        INVOICE_ID, "pending", 30000, "https://pay.test/invoice", None
+    )
+
+
+def test_parse_invoice_payment_details_and_missing_amount():
+    raw = raw_invoice(payment_details={"id": PAYMENT_ID, "status": "succeeded"})
+    del raw["amount"]
+    info = parse_invoice(raw)
+    assert info.amount is None and info.payment_id == PAYMENT_ID
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {"status": "pending"},
+        {"id": INVOICE_ID},
+        {"id": INVOICE_ID, "status": "pending", "payment_details": "x"},
+        {"id": INVOICE_ID, "status": "pending", "payment_details": {"status": "s"}},
+        {
+            "id": INVOICE_ID,
+            "status": "pending",
+            "amount": {"value": "1.00", "currency": "USD"},
+        },
+    ],
+)
+def test_parse_invoice_bad(bad):
+    with pytest.raises(YooKassaBadReply):
+        parse_invoice(bad)
+
+
+def test_invoice_url_only_https():
+    assert parse_invoice(raw_invoice(url="http://x")).url is None
+
+
+CART = [{"description": "300 ₽", "price": 30000, "quantity": 1}]
+
+
+def expires():
+    return datetime(2026, 12, 13, 9, 0, tzinfo=UTC)
+
+
+async def test_create_invoice_sends_live_shape(ledger):
+    call = scripted([raw_invoice()])
+    info = await make_client(ledger, call).create_invoice(
+        30000, "Пополнение", CART, expires()
+    )
+    assert call.calls == [
+        (
+            "create_invoice",
+            {
+                "amount": {"value": "300.00", "currency": "RUB"},
+                "cart": [
+                    {
+                        "description": "300 ₽",
+                        "price": {"value": "300.00", "currency": "RUB"},
+                        "quantity": 1,
+                    }
+                ],
+                "expires_at": "2026-12-13T09:00:00.000Z",
+                "description": "Пополнение",
+            },
+        )
+    ]
+    assert info.id == INVOICE_ID and info.url == "https://pay.test/invoice"
+    # адрес оплаты в журнал вызовов не попадает
+    assert "pay.test" not in str(ledger.mcp_calls())
+
+
+@pytest.mark.parametrize(
+    "amount,cart,description",
+    [
+        (0, CART, "d"),
+        (30000, [], "d"),
+        (30000, [{"description": "x", "price": 100, "quantity": 1}], "d"),
+        (30000, [{"description": "", "price": 30000, "quantity": 1}], "d"),
+        (30000, [{"description": "я" * 129, "price": 30000, "quantity": 1}], "d"),
+        (30000, [{"description": "x", "price": 30000, "quantity": 0}], "d"),
+        (30000, [{"description": "x", "price": 30000.0, "quantity": 1}], "d"),
+        (30000, CART, ""),
+    ],
+)
+async def test_create_invoice_rejects_before_sending(ledger, amount, cart, description):
+    call = scripted([])
+    with pytest.raises(CreateRejected):
+        await make_client(ledger, call).create_invoice(
+            amount, description, cart, expires()
+        )
+    assert call.calls == []
+
+
+async def test_create_invoice_naive_expiry_is_refused(ledger):
+    with pytest.raises(ValueError):
+        await make_client(ledger, scripted([])).create_invoice(
+            30000, "d", CART, datetime(2026, 12, 13)
+        )
+
+
+async def test_create_invoice_bad_reply_is_unknown_outcome(ledger):
+    with pytest.raises(YooKassaBadReply) as exc:
+        await make_client(ledger, scripted([{"url": "https://x"}])).create_invoice(
+            30000, "d", CART, expires()
         )
     assert not isinstance(exc.value, CreateRejected)
+
+
+async def test_get_invoice_checks_id(ledger):
+    client = make_client(ledger, scripted([raw_invoice("in-other")]))
+    with pytest.raises(YooKassaError):
+        await client.get_invoice(INVOICE_ID)
+    paid = raw_invoice(payment_details={"id": PAYMENT_ID, "status": "succeeded"})
+    got = await make_client(ledger, scripted([paid])).get_invoice(INVOICE_ID)
+    assert got.payment_id == PAYMENT_ID
 
 
 async def test_journal_failure_does_not_break_result(ledger, monkeypatch):
@@ -395,7 +529,7 @@ def test_unexpected_exception_in_sdk_block_is_unavailable_type():
 
 async def test_fake_returns_copies():
     fake = FakeYooKassa()
-    info = await fake.create_payment(100, "d")
+    info = await fake.create_payment(100)
     info.status = "succeeded"
     got = await fake.get_payment(info.id)
     assert got.status == "pending"
@@ -409,8 +543,8 @@ async def test_fake_returns_copies():
 async def test_fake_filters_by_creation_date_and_pages():
     fake = FakeYooKassa()
     for _ in range(150):
-        await fake.create_payment(100, "d")
-    old = await fake.create_payment(100, "old")
+        await fake.create_payment(100)
+    old = await fake.create_payment(100)
     fake.created_at[old.id] = datetime.now(UTC) - timedelta(days=3)
     assert len(await fake.get_payments_list(since())) == 150
     assert (
@@ -430,10 +564,11 @@ async def test_fake_filters_by_creation_date_and_pages():
 
 async def test_fake_is_strict_about_state():
     fake = FakeYooKassa()
-    for amount, description in [(0, "d"), (-5, "d"), (100, ""), (100, "я" * 129)]:
+    for amount in (0, -5, 1.5, True):
         with pytest.raises(ValueError):
-            await fake.create_payment(amount, description)
-    p = await fake.create_payment(1000, "d")
+            await fake.create_payment(amount)
+    p = await fake.create_payment(1000)
+    assert len(p.id) == 36  # как у живого сервера
     with pytest.raises(ValueError):
         fake.refund(p.id, 100)  # не оплачен
     fake.pay(p.id)
@@ -444,7 +579,7 @@ async def test_fake_is_strict_about_state():
     fake.refund(p.id, 600)
     with pytest.raises(ValueError):
         fake.refund(p.id, 500)  # больше остатка
-    q = await fake.create_payment(1000, "d")
+    q = await fake.create_payment(1000)
     fake.cancel(q.id)
     with pytest.raises(ValueError):
         fake.pay(q.id)
@@ -452,7 +587,7 @@ async def test_fake_is_strict_about_state():
 
 async def test_fake_switches():
     fake = FakeYooKassa()
-    p = await fake.create_payment(100, "d")
+    p = await fake.create_payment(100)
     fake.forget_in_lists(p.id)
     assert await fake.get_payments_list(since()) == []
     assert (await fake.get_payment(p.id)).id == p.id
@@ -460,11 +595,11 @@ async def test_fake_switches():
     assert (await fake.get_payment(p.id)).id == "zzz"
     fake.fail_create = YooKassaUnavailable("x")
     with pytest.raises(YooKassaUnavailable):
-        await fake.create_payment(100, "d")
+        await fake.create_payment(100)
     fake.fail_create = None
     fake.lose_create_reply = True
     with pytest.raises(YooKassaUnavailable):
-        await fake.create_payment(100, "d")
+        await fake.create_payment(100)
     assert len(fake.payments) == 2 and fake.calls["create_payment"] == 3
     fake.fail_lists = True
     with pytest.raises(YooKassaUnavailable):
@@ -476,8 +611,48 @@ async def test_fake_switches():
 
 async def test_fake_refund_status_and_list():
     fake = FakeYooKassa()
-    p = await fake.create_payment(1000, "d")
+    p = await fake.create_payment(1000)
     fake.pay(p.id, 1000)
     rid = fake.refund(p.id, 300, status="pending")
     assert (await fake.get_refund(rid)).status == "pending"
     assert [r.id for r in await fake.get_refunds_list(since())] == [rid]
+
+
+async def test_fake_can_behave_like_hackathon_shop():
+    """Флаги по умолчанию выключены; включённые повторяют живой магазин."""
+    fake = FakeYooKassa()
+    assert fake.receipt_required is False and fake.refunds_forbidden is False
+    p = await fake.create_payment(1000)
+    fake.pay(p.id)
+    fake.refund(p.id, 100)
+    await fake.get_refunds_list(since())  # по умолчанию работает
+    fake.receipt_required = True
+    fake.refunds_forbidden = True
+    with pytest.raises(ReceiptRequired):
+        await fake.create_payment(1000)
+    assert len(fake.payments) == 1  # отказ без внешнего эффекта
+    with pytest.raises(YooKassaForbidden):
+        await fake.get_refunds_list(since())
+    with pytest.raises(YooKassaForbidden):
+        await fake.get_refund("x")
+
+
+async def test_fake_invoice_lifecycle_in_live_shape():
+    fake = FakeYooKassa()
+    inv = await fake.create_invoice(30000, "d", CART, expires())
+    assert len(inv.id) == 39 and inv.id.startswith("in-") and inv.payment_id is None
+    assert inv.url.startswith("https://")
+    with pytest.raises(ValueError):
+        fake.cancel_invoice("in-нет")
+    pid = fake.pay_invoice(inv.id)
+    assert len(pid) == 36
+    got = await fake.get_invoice(inv.id)
+    assert got.payment_id == pid
+    assert (await fake.get_payment(pid)).amount == 30000
+    with pytest.raises(ValueError):
+        fake.pay_invoice(inv.id)  # второй раз платить нельзя
+    other = await fake.create_invoice(30000, "d", CART, expires())
+    fake.cancel_invoice(other.id)
+    assert (await fake.get_invoice(other.id)).status == "canceled"
+    with pytest.raises(YooKassaError):
+        await fake.get_invoice("in-неизвестный")
