@@ -1,0 +1,37 @@
+<section id="how" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Как устроено</p>
+<h2>Семь инструментов MCP ЮKassa из семи</h2>
+</div>
+<div class="row">
+<div class="col">
+<div class="flow">
+<div class="box"><p class="name">Агент покупателя</p></div>
+<x-shape kind="arrow-right" style="width:48px; height:24px; background:#12171C"></x-shape>
+<div class="box hot"><p class="name">Шлюз «Рубль-402»</p></div>
+<x-shape kind="arrow-right" style="width:48px; height:24px; background:#12171C"></x-shape>
+<div class="box"><p class="name">Сервер продавца</p></div>
+</div>
+<div class="chips">
+<div class="chip"><p class="name">Кассир — пополнение</p></div>
+<div class="chip"><p class="name">Ревизор — сверка</p></div>
+<div class="chip"><p class="name">Журнал — баланс</p></div>
+<div class="chip"><p class="name">MCP ЮKassa</p></div>
+</div>
+<p class="statement">Деньги считает код. Модель деньгами не распоряжается.</p>
+</div>
+<div class="col">
+<table class="tools">
+<tr><th style="width:38%">Инструмент</th><th>Зачем</th></tr>
+<tr><td>create_payment</td><td>Кассир создаёт пополнение</td></tr>
+<tr><td>get_payment</td><td>проверка оплаты</td></tr>
+<tr><td>get_payments_list</td><td>Ревизор ищет платежи без записи</td></tr>
+<tr><td>get_refund</td><td>Ревизор проверяет возврат</td></tr>
+<tr><td>get_refunds_list</td><td>Ревизор находит возвраты</td></tr>
+<tr><td>create_invoice</td><td>Кассир выставляет счёт</td></tr>
+<tr><td>get_invoice</td><td>проверка оплаты счёта</td></tr>
+</table>
+</div>
+</div>
+<aside>Шлюз стоит между агентом покупателя и сервером продавца. Он сам — сервер MCP для покупателя и клиент MCP для ЮKassa. Используются все семь инструментов; каждый вызов виден в панели владельца. Одна фраза: деньги считает код, модель деньгами не распоряжается. Счета в тестовом магазине не работают — они за флагом. 30 секунд.</aside>
+</section>

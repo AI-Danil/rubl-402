@@ -1,0 +1,15 @@
+.work/
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+.env
+*.sqlite3
+*.db
+.pytest_cache/
+.ruff_cache/
+# журналы учебных прогонов — внутренние, в сдачу не входят
+docs/superpowers/rehearsal-archive/
+docs/superpowers/rehearsal-notes.md
+docs/superpowers/rehearsal-run.md
+docs/superpowers/rehearsal-agents.md
