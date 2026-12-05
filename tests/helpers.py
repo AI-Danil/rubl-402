@@ -58,3 +58,9 @@ def make_prices() -> PriceList:
             Package("p1000", "1000 ₽", 100000),
         ],
     )
+
+
+def open_charges(ledger: Ledger) -> list[int]:
+    """Номера открытых списаний прямым запросом к таблице."""
+    rows = ledger._q("SELECT entry_id FROM open_charges ORDER BY entry_id")
+    return [r["entry_id"] for r in rows]
