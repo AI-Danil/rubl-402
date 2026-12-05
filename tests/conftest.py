@@ -1,4 +1,5 @@
 import pytest
+from helpers import make_prices
 
 from rubl402.ledger import Ledger
 
@@ -13,3 +14,8 @@ def ledger(tmp_path):
 @pytest.fixture
 def acc(ledger):
     return ledger.create_account("h")
+
+
+@pytest.fixture
+def prices():
+    return make_prices()

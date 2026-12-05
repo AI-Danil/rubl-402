@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from rubl402.ledger import InsufficientFunds, Ledger
+from rubl402.prices import Package, PriceList
 
 
 def run_in_two_threads(fn: Callable[[int], Any]) -> list:
@@ -46,3 +47,14 @@ def register_payment(
 ) -> None:
     row = ledger.reserve_payment(account_id, amount)
     assert ledger.attach_payment(row, payment_id, url) is True
+
+
+def make_prices() -> PriceList:
+    return PriceList(
+        tools={"search": 500, "company_check": 1500, "ping": 0},
+        packages=[
+            Package("p100", "100 ₽", 10000),
+            Package("p300", "300 ₽", 30000),
+            Package("p1000", "1000 ₽", 100000),
+        ],
+    )
