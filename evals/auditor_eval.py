@@ -6,13 +6,13 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fake_yookassa_server import running_server
 from fakes import FakeNotifier, FakeYooKassa
 
 from evals.live_run import RESULTS, ROOT
 from rubl402.auditor import Auditor
 from rubl402.cashier import Cashier, own_prefix
 from rubl402.config import load_settings
+from rubl402.demo.yookassa_server import running_server
 from rubl402.ledger import Ledger
 from rubl402.llm import OpenAICompatLLM
 from rubl402.prices import load_prices

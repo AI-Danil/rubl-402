@@ -1,4 +1,4 @@
-"""Поддельный MCP-сервер ЮKassa: семь инструментов поверх FakeYooKassa.
+"""Заглушка MCP-сервера ЮKassa: семь инструментов поверх FakeYooKassa.
 
 Строгий, как живой: отвергает лишние аргументы и неверный токен; успех —
 structuredContent и тот же JSON текстом; ошибка — isError и массив текстов
@@ -12,10 +12,10 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import uvicorn
-from fakes import FakeYooKassa
 from mcp import types
 from mcp.server import Server, ServerRequestContext
 
+from rubl402.demo.yookassa_stub import FakeYooKassa
 from rubl402.money import to_kopecks
 from rubl402.yookassa import (
     ARG_CURSOR,

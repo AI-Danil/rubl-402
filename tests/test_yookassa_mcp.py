@@ -2,11 +2,11 @@ from datetime import UTC, datetime, timedelta
 
 import httpx2
 import pytest
-from fake_yookassa_server import running_server
 from fakes import FakeYooKassa
 from pydantic import TypeAdapter
 
 from rubl402 import yookassa
+from rubl402.demo.yookassa_server import running_server
 from rubl402.yookassa import (
     McpYooKassa,
     YooKassaBadReply,

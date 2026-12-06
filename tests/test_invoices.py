@@ -4,13 +4,13 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from fake_yookassa_server import running_server
 from fakes import FakeLLM
 from helpers import make_cashier, make_settings
 
 from rubl402.app import build_app
 from rubl402.auditor import Auditor
 from rubl402.cashier import TopupUnavailable
+from rubl402.demo.yookassa_server import running_server
 from rubl402.guard import GuardError
 from rubl402.yookassa import McpYooKassa, YooKassaBadReply
 
