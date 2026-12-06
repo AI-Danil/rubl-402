@@ -1,4 +1,6 @@
 .work/
+/AGENTS.md
+/CLAUDE.md
 /prices.json
 .DS_Store
 .venv/
