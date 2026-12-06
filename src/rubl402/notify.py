@@ -254,7 +254,7 @@ async def deliver_outbox(ledger: Ledger, notifier: Notifier) -> int:
         sent = 0
         rejected = []
         state = _states.setdefault(ledger, {"stalls": 0, "warning_at": None})
-        for entry in ledger.unsent_notices():
+        for entry in ledger.unsent_notices(retry_threshold=MAX_MESSAGE_FAILURES):
             try:
                 accepted = await _send(ledger, notifier, entry)
             except Exception as exc:  # noqa: BLE001 - очередь хранится до следующей попытки
@@ -277,7 +277,7 @@ async def deliver_outbox(ledger: Ledger, notifier: Notifier) -> int:
                 ):
                     rejected.append(entry["id"])
                     # Нужен один успешный сосед для подтверждения частного отказа.
-                    if not sent and len(rejected) == 1:
+                    if not sent:
                         continue
                 break
             if accepted:

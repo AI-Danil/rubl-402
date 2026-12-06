@@ -191,8 +191,9 @@ def _panel_routes(settings, ledger, wall, clock):
     ]
 
 
-def _public_base(settings: Settings) -> str:
-    host = settings.public_host or "127.0.0.1:8000"
+def _public_base(settings: Settings, host: str, port: int) -> str:
+    local = "[::1]" if host == "::1" else host
+    host = settings.public_host or f"{local}:{port}"
     name = re.sub(r":[0-9]+$", "", host)
     return f"{'http' if name in LOCAL_HOSTS else 'https'}://{host}"
 
@@ -357,6 +358,8 @@ def build_app(
     now: Callable[[], datetime] | None = None,
     monotonic: Callable[[], float] | None = None,
     probe_yookassa: bool = False,
+    bind_host: str = "127.0.0.1",
+    bind_port: int = 8000,
 ) -> Starlette:
     quiet_http_logs()
     clock = monotonic or time.monotonic
@@ -436,7 +439,7 @@ def build_app(
     tools_cache = _ToolsCache(gateway, clock)
     keys_minute = RateLimiter(KEYS_PER_MINUTE, 60, clock)
     keys_day = RateLimiter(KEYS_PER_DAY, 86400, clock)
-    base = _public_base(settings)
+    base = _public_base(settings, bind_host, bind_port)
     template = (WEB_DIR / "key.html").read_text(encoding="utf-8")
     seller = settings.seller_name or "платный MCP-сервер"
 
@@ -481,12 +484,17 @@ def build_app(
             return _too_many()
         key = new_key()
         ledger.create_account(hash_key(key))  # в базе только хеш
+        effective_base = base
+        if bind_port == 0 and not settings.public_host and request.scope.get("server"):
+            effective_base = _public_base(
+                settings, bind_host, request.scope["server"][1]
+            )
         values = {
             "seller": seller,
             "form_hidden": "hidden",
             "result_hidden": "",
             "key": key,
-            **_setup_lines(base, key),
+            **_setup_lines(effective_base, key),
         }
         return HTMLResponse(render(template, values), headers=_HEADERS)
 

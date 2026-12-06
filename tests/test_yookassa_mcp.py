@@ -71,6 +71,29 @@ async def test_extra_argument_is_rejected_by_server(ledger):
             await client.get_payment("нет такого")
 
 
+async def test_bounded_calendar_filters_both_lists(ledger):
+    fake = FakeYooKassa()
+    paid = []
+    refunds = []
+    now = datetime.now(UTC)
+    for days in (8, 4, 1):
+        item = await fake.create_payment(1000)
+        fake.pay(item.id)
+        rid = fake.refund(item.id, 1000)
+        fake.created_at[item.id] = fake.created_at[rid] = now - timedelta(days=days)
+        paid.append(item.id)
+        refunds.append(rid)
+    async with running_server(fake, TOKEN) as url:
+        client = McpYooKassa(url, TOKEN, ledger, "test")
+        start, end = now - timedelta(days=6), now - timedelta(days=2)
+        assert [p.id for p in await client.get_payments_list(start, until=end)] == [
+            paid[1]
+        ]
+        assert [r.id for r in await client.get_refunds_list(start, until=end)] == [
+            refunds[1]
+        ]
+
+
 async def test_wrong_token_is_unavailable(ledger):
     async with running_server(FakeYooKassa(), TOKEN) as url:
         client = McpYooKassa(url, "tok-bad", ledger, "test")

@@ -166,6 +166,53 @@ async def test_network_outage_copies_notice_to_events_once(ledger, acc, caplog):
         await bot.aclose()
 
 
+async def test_rejected_prefix_does_not_hide_approval(ledger, acc):
+    for text in ["первое", "второе"]:
+        ledger.enqueue_notice(text)
+    aid = approval(ledger, acc)
+
+    def respond(_, payload):
+        if "reply_markup" in payload:
+            return ok()
+        return httpx2.Response(
+            400, json={"error_code": 400, "description": "message is too long"}
+        )
+
+    bot, requests = make_bot(ledger, respond)
+    for _ in range(12):
+        await deliver_outbox(ledger, bot)
+    approvals = [p for _, p in requests if "reply_markup" in p]
+    assert len(approvals) == 1 and str(aid) in str(approvals)
+    assert not ledger.unsent_notices()
+    await bot.aclose()
+
+
+async def test_many_rejected_items_leave_room_for_new_notice_and_stop_on_outage(ledger):
+    for _ in range(52):
+        nid = ledger.enqueue_notice("сломано")
+        for _ in range(5):
+            ledger.fail_notice(nid)
+    ledger.enqueue_notice("важное")
+    offline = True
+
+    def respond(_, payload):
+        if offline:
+            return httpx2.Response(401, json={"error_code": 401})
+        if payload["text"] == "важное":
+            return ok()
+        return httpx2.Response(
+            400, json={"error_code": 400, "description": "message is too long"}
+        )
+
+    bot, requests = make_bot(ledger, respond)
+    assert await deliver_outbox(ledger, bot) == 0 and len(requests) == 1
+    assert len(ledger.unsent_notices(100)) == 53
+    offline = False
+    assert await deliver_outbox(ledger, bot) == 1
+    assert requests[-1][1]["text"] == "важное" and len(requests) <= 8
+    await bot.aclose()
+
+
 async def test_poll_retries_bad_update_and_continues(ledger, acc, monkeypatch):
     aid = approval(ledger, acc)
     update = {"update_id": 11, **callback(ledger, aid)}

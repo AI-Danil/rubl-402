@@ -156,7 +156,11 @@ class FakeYooKassa:
         return replace(self.invoices[invoice_id])
 
     async def get_payments_list(
-        self, since: datetime, status: str | None = None
+        self,
+        since: datetime,
+        status: str | None = None,
+        *,
+        until: datetime | None = None,
     ) -> list[PaymentInfo]:
         self._count("get_payments")
         if self.fail_lists:
@@ -164,7 +168,9 @@ class FakeYooKassa:
         result: list[PaymentInfo] = []
         cursor = None
         while True:
-            page = self.page("payments", since, status, limit=100, cursor=cursor)
+            page = self.page(
+                "payments", since, status, limit=100, cursor=cursor, until=until
+            )
             for raw in page[LIST_FIELD]:
                 if raw["amount"]["currency"] == "RUB":
                     result.append(self._payment_from_raw(raw))
@@ -189,7 +195,9 @@ class FakeYooKassa:
         )
         return info
 
-    async def get_refunds_list(self, since: datetime) -> list[RefundInfo]:
+    async def get_refunds_list(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[RefundInfo]:
         self._count("get_refunds")
         if self.refunds_list_override is not None:
             return list(self.refunds_list_override)
@@ -200,7 +208,9 @@ class FakeYooKassa:
         result: list[RefundInfo] = []
         cursor = None
         while True:
-            page = self.page("refunds", since, None, limit=100, cursor=cursor)
+            page = self.page(
+                "refunds", since, None, limit=100, cursor=cursor, until=until
+            )
             result.extend(self._refund_from_raw(raw) for raw in page[LIST_FIELD])
             cursor = page[CURSOR_FIELD]
             if cursor is None:
@@ -218,6 +228,7 @@ class FakeYooKassa:
         *,
         limit: int,
         cursor: str | None,
+        until: datetime | None = None,
     ) -> dict:
         if kind not in ("payments", "refunds"):
             raise ValueError("kind: payments или refunds")
@@ -232,6 +243,7 @@ class FakeYooKassa:
                 for key in store
                 if key not in self._hidden
                 and self.created_at[key] >= since
+                and (until is None or self.created_at[key] <= until)
                 and (status is None or store[key].status == status)
             ),
         )

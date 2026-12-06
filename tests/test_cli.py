@@ -4,6 +4,38 @@ from rubl402.cli import main
 from rubl402.ledger import Ledger
 
 
+@pytest.mark.parametrize(
+    "public,expected",
+    [("", "http://127.0.0.1:8010/mcp"), ("example.test", "https://example.test/mcp")],
+)
+def test_serve_advertises_bind_port(tmp_path, monkeypatch, public, expected):
+    import asyncio
+
+    import httpx2
+    import uvicorn
+    from helpers import make_settings
+
+    from rubl402 import cli
+
+    settings = make_settings(tmp_path, public_host=public)
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+
+    def run(app, **kw):
+        async def check():
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app), base_url="http://localhost"
+            ) as client:
+                assert expected in (await client.post("/keys")).text
+
+        try:
+            asyncio.run(check())
+        finally:
+            app.state.ledger.close()
+
+    monkeypatch.setattr(uvicorn, "run", run)
+    assert main(["serve", "--port", "8010"]) == 0
+
+
 @pytest.mark.parametrize("code", [401, 404, None])
 def test_bot_preflight_checks_credentials_without_sending(tmp_path, monkeypatch, code):
     from helpers import make_settings

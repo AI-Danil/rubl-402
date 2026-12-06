@@ -10,6 +10,93 @@ from rubl402.cashier import own_prefix
 from rubl402.yookassa import YooKassaUnavailable
 
 
+async def test_bad_reply_for_unknown_payment_keeps_refund(auditor, yk, ledger, acc):
+    from rubl402.yookassa import YooKassaBadReply
+
+    pid = "later-linked"
+    yk.add_payment(pid, "succeeded", 1500, "Заказ")
+    rid = yk.refund(pid, 1500)
+    yk.raise_on_get_payment[pid] = YooKassaBadReply("не удалось прочитать платёж")
+    report = await auditor.reconcile()
+    assert report.failed and [item["key"] for item in ledger.deferred("refund")] == [
+        rid
+    ]
+    yk.raise_on_get_payment.clear()
+    register_payment(ledger, acc, pid, 1500, "url")
+    report = await auditor.reconcile()
+    assert report.refunded == [rid] and ledger.balance(acc) == 0
+    assert not ledger.deferred("refund") and ledger.refund_known(rid)
+
+
+async def test_nine_day_outage_walks_old_interval_before_recent(
+    yk, ledger, prices, notifier, cashier, acc
+):
+    from rubl402.auditor import MAX_WINDOW, utcnow
+
+    now = utcnow()
+    t = await cashier.create_topup(acc, "p100")
+    yk.pay(t.payment_id)
+    await cashier.settle_pending(acc)
+    rid = yk.refund(t.payment_id, 3000)
+    yk.age_refund(rid, days=8)
+    old = now - timedelta(days=9)
+    for name in ("payments", "refunds"):
+        ledger.set_mark(name, old)
+    for _ in range(2):
+        audit = Auditor(None, yk, ledger, prices, notifier, now=lambda: now)
+        await audit.reconcile()
+        if _ == 0:
+            assert old < ledger.get_mark("refunds") <= old + MAX_WINDOW
+    assert ledger.refund_known(rid) and ledger.balance(acc) == 7000
+    assert ledger.get_mark("refunds") == now
+
+
+async def test_unparsed_payments_visible_and_retried_outside_live_window(
+    auditor, yk, ledger, monkeypatch
+):
+    from rubl402.auditor import utcnow
+
+    now = utcnow()
+    old = now - timedelta(days=8)
+    ledger.set_mark("payments", old)
+    recovered = old + timedelta(hours=8)
+    yk.add_payment(
+        "unparsed", "succeeded", 500, own_prefix(ledger.gateway_tag()) + " пополнение"
+    )
+    yk.created_at["unparsed"] = recovered
+    original = yk.get_payments_list
+    broken = True
+    calls = []
+
+    async def listing(since, status=None, *, until=None):
+        calls.append((since, until))
+        items = (
+            await original(since, status=status, until=until)
+            if until is not None
+            else await original(since, status=status)
+        )
+        if broken and any(p.id == "unparsed" for p in items):
+            yk.last_skipped = 1
+            yk.last_skipped_ids = []
+            return [p for p in items if p.id != "unparsed"]
+        return items
+
+    monkeypatch.setattr(yk, "get_payments_list", listing)
+    report = await auditor.reconcile()
+    assert any(
+        "платеж" in p.lower() and "не разобран" in p.lower() for p in report.problems
+    )
+    broken = False
+    discovered = []
+    for _ in range(12):
+        before = len(calls)
+        discovered.extend((await auditor.reconcile()).unknown)
+        assert len(calls) - before <= 2
+    assert discovered == ["unparsed"] and ledger.get_mark("payments") > now - timedelta(
+        minutes=1
+    )
+
+
 async def test_background_audit_recovers_after_failed_iteration(
     tmp_path, yk, upstream, notifier, monkeypatch
 ):

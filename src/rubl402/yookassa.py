@@ -11,7 +11,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import httpx2
@@ -130,10 +130,16 @@ class YooKassa(Protocol):
     ) -> InvoiceInfo: ...
     async def get_invoice(self, invoice_id: str) -> InvoiceInfo: ...
     async def get_payments_list(
-        self, since: datetime, status: str | None = None
+        self,
+        since: datetime,
+        status: str | None = None,
+        *,
+        until: datetime | None = None,
     ) -> list[PaymentInfo]: ...
     async def get_refund(self, refund_id: str) -> RefundInfo: ...
-    async def get_refunds_list(self, since: datetime) -> list[RefundInfo]: ...
+    async def get_refunds_list(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[RefundInfo]: ...
 
 
 # --- разбор ответов -----------------------------------------------------------
@@ -545,24 +551,40 @@ class McpYooKassa:
         )
         return items
 
-    def _since_args(self, since: datetime) -> dict:
+    def _since_args(self, since: datetime, until: datetime | None) -> dict:
         if since.tzinfo is None:
             raise ValueError("since должен быть с часовым поясом")
-        return {
+        args = {
             ARG_SINCE: since.astimezone(UTC).strftime(DATE_FORMAT),
             "limit": PAGE_LIMIT,
         }
+        if until is not None:
+            if until.tzinfo is None or until < since:
+                raise ValueError("Некорректная верхняя граница периода")
+            # Формат сервера имеет точность до секунды. Верхнюю границу
+            # округляем вверх, чтобы включить платёж внутри последней секунды.
+            upper = until + timedelta(seconds=1) if until.microsecond else until
+            args["created_at_lte"] = upper.astimezone(UTC).strftime(DATE_FORMAT)
+        return args
 
     async def get_payments_list(
-        self, since: datetime, status: str | None = None
+        self,
+        since: datetime,
+        status: str | None = None,
+        *,
+        until: datetime | None = None,
     ) -> list[PaymentInfo]:
-        args = self._since_args(since)
+        args = self._since_args(since, until)
         if status is not None:
             args["status"] = status
         return await self._list(TOOL_PAYMENTS, args, parse_payment)
 
-    async def get_refunds_list(self, since: datetime) -> list[RefundInfo]:
-        return await self._list(TOOL_REFUNDS, self._since_args(since), parse_refund)
+    async def get_refunds_list(
+        self, since: datetime, *, until: datetime | None = None
+    ) -> list[RefundInfo]:
+        return await self._list(
+            TOOL_REFUNDS, self._since_args(since, until), parse_refund
+        )
 
 
 async def _demo() -> None:

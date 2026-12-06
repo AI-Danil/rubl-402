@@ -62,7 +62,9 @@ def _serve(args: argparse.Namespace) -> int:
             token = settings.telegram_token.strip()
             if token and not any(c.isspace() for c in token):
                 asyncio.run(_probe_bot(settings))
-            app = build_app(settings, probe_yookassa=True)
+            app = build_app(
+                settings, probe_yookassa=True, bind_host=args.host, bind_port=args.port
+            )
         except (ValueError, OSError, TelegramError) as exc:
             return _fail(f"не удалось собрать сервис: {exc}")
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

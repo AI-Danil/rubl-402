@@ -93,7 +93,90 @@ class Auditor:
 
     def _window(self, name, now):
         mark = self.ledger.get_mark(name) or now
-        return max(now - MAX_WINDOW, min(mark - MARK_OVERLAP, now - MIN_WINDOW))
+        since = min(mark - MARK_OVERLAP, now - MIN_WINDOW)
+        return since, min(now, since + MAX_WINDOW)
+
+    async def _read_window(self, kind, since, until):
+        if kind == "payments":
+            data = await self.yk.get_payments_list(
+                since, status="succeeded", until=until
+            )
+        else:
+            data = await self.yk.get_refunds_list(since, until=until)
+        return data, self.yk.last_skipped
+
+    async def _list_for_audit(self, kind, now, report):
+        since, until = self._window(kind, now)
+        retry_kind = kind + "_scan"
+        pending = self.ledger.deferred(retry_kind, 1)
+        try:
+            data, skipped = await self._read_window(kind, since, until)
+        except YooKassaForbidden as exc:
+            if kind != "refunds":
+                report.error(exc)
+            else:
+                report._answered = True
+                self._once(
+                    report,
+                    "refunds_forbidden",
+                    now.date().isoformat(),
+                    "Возвраты недоступны в этом магазине: ЮKassa отклонила запрос списка.",
+                )
+            return [], None, None
+        except Exception as exc:  # noqa: BLE001 - локальная очередь должна продолжать работать
+            report.error(exc)
+            return [], None, None
+        report._answered = True
+        if skipped:
+            label = "платежей" if kind == "payments" else "возврата"
+            self._once(
+                report,
+                kind + "_skipped",
+                now.date().isoformat(),
+                f"Записей списка {label} не разобрано: {skipped}. Запланирована повторная проверка.",
+            )
+            report.failed = True
+            # У повреждённой записи может отсутствовать даже ID или дата.
+            # Повторяем календарные сутки, не блокируя общий курсор.
+            day = since.astimezone(UTC).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            while day <= until:
+                self.ledger.defer(retry_kind, day.isoformat())
+                day += DAY
+        resolved = None
+        if pending and (
+            pending[0]["last_try"] is None or pending[0]["last_try"] <= now - DAY
+        ):
+            key = pending[0]["key"]
+            day = datetime.fromisoformat(key)
+            try:
+                retried, remaining = await self._read_window(
+                    kind, day, min(day + DAY, now)
+                )
+            except Exception as exc:  # noqa: BLE001 - основной курсор независим от повтора
+                self.ledger.touch_deferred(retry_kind, key, False)
+                report.error(exc)
+            else:
+                data = list({p.id: p for p in [*data, *retried]}.values())
+                if remaining:
+                    self.ledger.touch_deferred(retry_kind, key, False)
+                    report.failed = True
+                    self._once(
+                        report,
+                        kind + "_retry_partial",
+                        f"{key}:{now.date()}",
+                        f"Повтор списка за {day.date()}: не разобрано {remaining} записей. Следующая попытка через сутки.",
+                    )
+                else:
+                    resolved = key
+        return data, until, resolved
+
+    def _finish_list(self, kind, until, resolved):
+        if until is not None:
+            self.ledger.set_mark(kind, until)
+        if resolved is not None:
+            self.ledger.resolve_deferred(kind + "_scan", resolved)
 
     def _once(self, report, kind, key, message):
         if self.ledger.note_once(kind, key):
@@ -163,16 +246,7 @@ class Auditor:
         return checks.invoices_complete
 
     async def _payments(self, report, checks, now):
-        try:
-            listed = await self.yk.get_payments_list(
-                self._window("payments", now), status="succeeded"
-            )
-        except Exception as exc:  # noqa: BLE001 - очередь работает при любом сбое списка
-            report.error(exc)
-            listed = []
-        else:
-            report._answered = True
-            self.ledger.set_mark("payments", now)
+        listed, until, resolved = await self._list_for_audit("payments", now, report)
         known, unknown = [], []
         for payment in listed:
             row = self.ledger.payment(payment.id)
@@ -198,6 +272,7 @@ class Auditor:
                         report.problems.append(
                             f"Сирота {payment.id}, строка {row.row_id}, счёт {row.account_id}. Нужна проверка."
                         )
+        self._finish_list("payments", until, resolved)
 
     async def _refund_one(self, item, report, checks):
         rid, pid = item["key"], item["data"]
@@ -217,10 +292,7 @@ class Auditor:
             if row is None and not complete:
                 return False
         if row is None:
-            try:
-                payment = await self.yk.get_payment(pid)
-            except YooKassaBadReply:
-                return True
+            payment = await self.yk.get_payment(pid)
             if payment.id != pid:
                 raise YooKassaBadReply("Не совпал идентификатор платежа")
             if not payment.description.startswith(self._prefix):
@@ -244,31 +316,10 @@ class Auditor:
         return True
 
     async def _refunds(self, report, checks, now):
-        try:
-            listed = await self.yk.get_refunds_list(self._window("refunds", now))
-        except YooKassaForbidden:
-            report._answered = True
-            self._once(
-                report,
-                "refunds_forbidden",
-                now.date().isoformat(),
-                "Возвраты недоступны в этом магазине: ЮKassa отклонила запрос списка.",
-            )
-        except Exception as exc:  # noqa: BLE001 - ранее отложенные возвраты остаются доступны
-            report.error(exc)
-        else:
-            report._answered = True
-            for info in listed:
-                self.ledger.list_refund(info.id, info.payment_id)
-            self.ledger.set_mark("refunds", now)
-            if self.yk.last_skipped:
-                self._once(
-                    report,
-                    "refunds_skipped",
-                    now.date().isoformat(),
-                    f"Записей возврата не разобрано: {self.yk.last_skipped}.",
-                )
-                report.failed |= not listed
+        listed, until, resolved = await self._list_for_audit("refunds", now, report)
+        for info in listed:
+            self.ledger.list_refund(info.id, info.payment_id)
+        self._finish_list("refunds", until, resolved)
         streak = 0
         for item in self.ledger.refunds_to_check(BATCH, now, REFUND_MAX_ATTEMPTS):
             rid = item["key"]

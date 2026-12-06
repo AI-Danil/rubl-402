@@ -42,6 +42,7 @@ _SCHEMAS: dict[str, dict] = {
     "get_invoice": {"id": _STRING},
     TOOL_PAYMENTS: {
         ARG_SINCE: _STRING,
+        "created_at_lte": _STRING,
         "status": _STRING,
         "limit": {"type": "integer"},
         ARG_CURSOR: _STRING,
@@ -49,6 +50,7 @@ _SCHEMAS: dict[str, dict] = {
     "get_refund": {"id": _STRING},
     TOOL_REFUNDS: {
         ARG_SINCE: _STRING,
+        "created_at_lte": _STRING,
         "status": _STRING,
         "limit": {"type": "integer"},
         ARG_CURSOR: _STRING,
@@ -173,6 +175,9 @@ async def _dispatch(fake: FakeYooKassa, name: str, args: dict) -> dict:
         args.get("status"),
         limit=args.get("limit", 10),
         cursor=args.get(ARG_CURSOR),
+        until=datetime.strptime(args["created_at_lte"], DATE_FORMAT).replace(tzinfo=UTC)
+        if "created_at_lte" in args
+        else None,
     )
 
 

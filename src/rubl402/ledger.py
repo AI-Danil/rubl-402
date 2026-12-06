@@ -1020,10 +1020,21 @@ class Ledger:
             )
             return cur.lastrowid
 
-    def unsent_notices(self, limit: int = 50) -> list[dict]:
-        rows = self._q(
-            "SELECT * FROM notices WHERE state = 0 ORDER BY id LIMIT ?", (limit,)
-        )
+    def unsent_notices(
+        self, limit: int = 50, *, retry_threshold: int | None = None
+    ) -> list[dict]:
+        if retry_threshold is None:
+            rows = self._q(
+                "SELECT * FROM notices WHERE state=0 ORDER BY id LIMIT ?", (limit,)
+            )
+        else:
+            # Сохраняем место для непроверенного хвоста за многочисленными браками.
+            rows = self._q(
+                "SELECT * FROM notices WHERE state=0 AND (failures < ? OR id IN "
+                "(SELECT id FROM notices WHERE state=0 AND failures >= ? ORDER BY failures,id LIMIT ?)) "
+                "ORDER BY id LIMIT ?",
+                (retry_threshold, retry_threshold, min(5, max(0, limit - 1)), limit),
+            )
         return [
             {
                 "id": r["id"],
