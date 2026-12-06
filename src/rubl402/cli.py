@@ -1,8 +1,9 @@
-"""Команды: rubl402 serve, rubl402 revoke."""
+"""Команды: rubl402 serve, rubl402 demo, rubl402 revoke."""
 
 import argparse
 import asyncio
 import fcntl
+import os
 import sqlite3
 import sys
 from datetime import UTC, datetime
@@ -68,6 +69,42 @@ def _serve(args: argparse.Namespace) -> int:
         except (ValueError, OSError, TelegramError) as exc:
             return _fail(f"не удалось собрать сервис: {exc}")
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
+def _demo(args: argparse.Namespace) -> int:
+    """Демо-стенд. Переменные ЮKassa здесь не читаются: берётся только модель."""
+    from rubl402.demo.stand import DemoStand, LlmConfig, parse_llm_cap
+
+    try:
+        settings = load_settings()
+        cap = parse_llm_cap(os.environ.get("DEMO_LLM_DAILY_CAP"))
+    except ValueError as exc:
+        return _fail(str(exc))
+    if args.host not in LOCAL_BINDS and not settings.public_host:
+        return _fail("для нелокального --host задайте PUBLIC_HOST")
+    llm = None
+    if settings.llm_base_url and settings.llm_model:
+        llm = LlmConfig(
+            settings.llm_base_url,
+            settings.llm_api_key,
+            settings.llm_model,
+            settings.llm_extra_headers,
+            settings.llm_extra_body,
+        )
+    import uvicorn
+
+    stand = DemoStand(
+        llm=llm,
+        llm_cap=cap,
+        public_host=settings.public_host,
+        bind_host=args.host,
+        bind_port=args.port,
+    )
+    try:
+        uvicorn.run(stand, host=args.host, port=args.port, log_level="warning")
+    except RuntimeError as exc:
+        return _fail(str(exc))
     return 0
 
 
@@ -213,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.set_defaults(run=_serve)
+    demo = sub.add_parser("demo", help="демо-стенд с заглушкой ЮKassa")
+    demo.add_argument("--host", default="127.0.0.1")
+    demo.add_argument("--port", type=int, default=8000)
+    demo.set_defaults(run=_demo)
     revoke = sub.add_parser("revoke", help="отозвать ключ покупателя")
     revoke.add_argument("account_id", type=int)
     revoke.set_defaults(run=_revoke)

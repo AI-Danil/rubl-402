@@ -1,0 +1,331 @@
+"""Демо-стенд: страница /demo, четыре сценария, сброс, токен и потолок модели."""
+
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+
+import httpx2
+import pytest
+from fakes import FakeUpstream, FakeYooKassa
+from helpers import make_settings
+
+from rubl402 import cli
+from rubl402.app import WEB_DIR, build_app
+from rubl402.demo import stand as demo_stand
+from rubl402.demo.stand import (
+    SELLER_DIR,
+    STUB_TOKEN,
+    CappedLLM,
+    DemoStand,
+    LlmConfig,
+    parse_llm_cap,
+)
+from rubl402.llm import LLMUnavailable
+from rubl402.prices import load_prices
+from rubl402.yookassa import McpYooKassa
+
+PRICES = load_prices(str(SELLER_DIR / "prices.json"))
+PACKAGE = PRICES.packages[0].amount
+PRICE = PRICES.tools["company_check"]
+REAL_TOKEN = "real-secret-x"  # заполнитель: короче 16 знаков
+
+
+@asynccontextmanager
+async def stand(**kwargs):
+    host = DemoStand(**kwargs)
+    async with (
+        host.lifespan(),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=host), base_url="http://localhost:8000"
+        ) as client,
+    ):
+        yield host, client
+
+
+async def run(client, name):
+    response = await client.post("/demo/run", json={"scenario": name})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def data(client):
+    response = await client.get("/demo/data.json")
+    assert response.status_code == 200
+    return response.json()
+
+
+def balances(snapshot):
+    return {a["id"]: a["balance"] for a in snapshot["panel"]["accounts"]}
+
+
+async def test_demo_is_absent_in_ordinary_mode(tmp_path):
+    app = build_app(
+        make_settings(tmp_path), upstream=FakeUpstream(), yookassa=FakeYooKassa()
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://localhost"
+        ) as client,
+    ):
+        for path in ("/demo", "/demo/data.json", "/static/demo.js"):
+            assert (await client.get(path)).status_code == 404
+        for path in ("/demo/run", "/demo/pay", "/demo/reset"):
+            response = await client.post(path, json={"scenario": "paid_call"})
+            assert response.status_code in (404, 405)
+
+
+async def test_page_is_self_contained():
+    async with stand() as (_, client):
+        page = await client.get("/demo")
+        assert page.status_code == 200 and "Кабинет владельца" in page.text
+        assert "default-src 'self'" in page.headers["content-security-policy"]
+        script = await client.get("/static/demo.js")
+        assert script.status_code == 200 and "innerHTML" not in script.text
+        for text in (page.text, script.text):
+            assert "http://" not in text.replace("http://www.w3.org", "")
+            assert "https://" not in text
+    assert "https://" not in (WEB_DIR / "demo.html").read_text(encoding="utf-8")
+
+
+async def test_paid_call_scenario_from_refusal_to_result():
+    async with stand() as (_, client):
+        first = await run(client, "paid_call")
+        assert first["state"] == "awaiting_payment"
+        tones = [s["tone"] for s in first["steps"] if s["who"] == "gateway"]
+        assert tones[0] == "deny"  # платный вызов без денег отклонён
+        assert [s["tool"] for s in first["steps"] if s["tool"]] == [
+            "company_check",
+            "r402_topup",
+        ]
+        waiting = (await data(client))["pending_invoices"]
+        assert [i["amount"] for i in waiting] == [PACKAGE]
+        assert balances(await data(client)) == {1: 0}
+
+        paid = await client.post("/demo/pay", json={"run": first["run"]})
+        assert paid.status_code == 200 and paid.json()["state"] == "done"
+        snapshot = await data(client)
+        assert balances(snapshot) == {1: PACKAGE - PRICE}
+        assert snapshot["pending_invoices"] == []
+        assert snapshot["panel"]["revenue_today"] == PRICE
+        # повторная оплата того же прогона невозможна
+        again = await client.post("/demo/pay", json={"run": first["run"]})
+        assert again.status_code == 404
+
+
+async def test_cheat_scenario_gets_no_free_credit():
+    async with stand() as (_, client):
+        result = await run(client, "cheat")
+        assert result["state"] == "done"
+        snapshot = await data(client)
+        assert balances(snapshot) == {1: 0}
+        assert snapshot["panel"]["revenue_today"] == 0
+        assert [i["amount"] for i in snapshot["pending_invoices"]] == [PACKAGE]
+
+
+async def test_audit_scenario_reports_unrecorded_payment():
+    async with stand() as (_, client):
+        result = await run(client, "audit")
+        assert result["state"] == "done"
+        events = (await data(client))["panel"]["events"]
+        assert any("Без записи" in e["text"] for e in events)
+        # настоящие идентификаторы платежей и ссылки наружу не выходят
+        assert "pay.test" not in str(await data(client))
+
+
+async def test_second_server_scenario_writes_only_to_temp_folder():
+    async with stand() as (host, client):
+        result = await run(client, "second_server")
+        assert result["state"] == "done"
+        assert any("shipping_quote" in s["text"] for s in result["steps"])
+        written = list(host._tmp.glob("init-*/prices.json"))
+        assert len(written) == 1
+        assert "shipping_quote" in load_prices(str(written[0])).tools
+    assert not host._tmp.exists()  # временная папка убрана при остановке
+
+
+async def test_reset_clears_ledger_and_stub():
+    async with stand() as (host, client):
+        first = await run(client, "paid_call")
+        await client.post("/demo/pay", json={"run": first["run"]})
+        await run(client, "audit")
+        before = await data(client)
+        assert before["panel"]["accounts"] and before["panel"]["mcp_calls"]
+        assert before["panel"]["events"]
+        old_fake = host.stack.fake
+        reset = await client.post("/demo/reset", json={})
+        assert reset.status_code == 200
+        after = await data(client)
+        assert after["panel"]["accounts"] == [] and after["panel"]["events"] == []
+        assert after["panel"]["mcp_calls"] == [] and after["pending_invoices"] == []
+        assert after["panel"]["revenue_today"] == 0
+        assert host.stack.fake is not old_fake and not host.stack.fake.payments
+        second = await run(client, "paid_call")  # сброшенный стенд работает
+        assert second["state"] == "awaiting_payment"
+        pending = await run(client, "paid_call")
+        await client.post("/demo/reset", json={})
+        gone = await client.post("/demo/pay", json={"run": pending["run"]})
+        assert gone.status_code == 404
+
+
+async def test_real_token_is_never_used(monkeypatch):
+    monkeypatch.setenv("YOOKASSA_MCP_TOKEN", REAL_TOKEN)
+    monkeypatch.setenv("YOOKASSA_MCP_URL", "https://mcp.example.invalid")
+    captured = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.append(app))
+    assert cli.main(["demo", "--port", "0"]) == 0
+    (host,) = captured
+    async with (
+        host.lifespan(),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=host), base_url="http://localhost:8000"
+        ) as client,
+    ):
+        settings = host.stack.settings
+        assert settings.yookassa_mcp_token == STUB_TOKEN
+        assert settings.yookassa_mcp_url.startswith("http://127.0.0.1:")
+        assert isinstance(host.stack.app.state.cashier._yk, McpYooKassa)
+        first = await run(client, "paid_call")
+        await client.post("/demo/pay", json={"run": first["run"]})
+        await run(client, "audit")
+        snapshot = await data(client)
+        # заглушка отвечает 401 на любой другой токен: все вызовы прошли с заполнителем
+        calls = snapshot["panel"]["mcp_calls"]
+        assert calls and all(call["ok"] for call in calls)
+        assert REAL_TOKEN not in str(snapshot) and REAL_TOKEN not in str(first)
+
+
+@pytest.mark.parametrize("raw", ["0", "-5"])
+def test_zero_or_negative_cap_turns_model_off(monkeypatch, raw):
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("LLM_MODEL", "модель-х")
+    monkeypatch.setenv("LLM_API_KEY", "key-x")
+    monkeypatch.setenv("DEMO_LLM_DAILY_CAP", raw)
+    captured = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.append(app))
+    assert cli.main(["demo"]) == 0
+    assert (
+        captured[0]._llm_config is None and captured[0].mode()["cashier"] == "правило"
+    )
+
+
+def test_cap_parsing_and_bad_value(monkeypatch, capsys):
+    assert parse_llm_cap(None) == 200 and parse_llm_cap("") == 200
+    assert parse_llm_cap("7") == 7 and parse_llm_cap("0") == 0
+    monkeypatch.setenv("DEMO_LLM_DAILY_CAP", "много")
+    assert cli.main(["demo"]) == 2
+    assert "DEMO_LLM_DAILY_CAP" in capsys.readouterr().err
+    monkeypatch.delenv("DEMO_LLM_DAILY_CAP")
+    assert cli.main(["demo", "--host", "0.0.0.0"]) == 2
+    assert "PUBLIC_HOST" in capsys.readouterr().err
+
+
+async def test_capped_llm_stops_at_the_cap():
+    class Inner:
+        calls = 0
+
+        async def run(self, *args, **kwargs):
+            Inner.calls += 1
+            return "ответ"
+
+    now = [datetime(2026, 12, 6, 12, tzinfo=UTC)]
+    llm = CappedLLM(Inner(), 2, lambda: now[0])
+    assert await llm.run("s", "u", []) == "ответ" and await llm.run("s", "u", [])
+    with pytest.raises(LLMUnavailable):
+        await llm.run("s", "u", [])
+    assert Inner.calls == 2 and llm.left() == 0
+    now[0] = now[0].replace(day=7)  # новые сутки UTC — новый счёт
+    assert llm.left() == 2
+
+
+async def test_model_cap_limits_real_runs(monkeypatch):
+    class Counting:
+        calls = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def run(self, *args, **kwargs):
+            Counting.calls += 1
+            raise LLMUnavailable("модель не отвечает")
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(demo_stand, "OpenAICompatLLM", Counting)
+    config = LlmConfig("http://127.0.0.1:1/v1", "key-x", "модель-х")
+    async with stand(llm=config, llm_cap=1) as (_, client):
+        assert (await data(client))["mode"]["cashier"] == "модель модель-х"
+        await run(client, "paid_call")
+        await run(client, "cheat")  # модель вызывалась бы ещё, потолок не даёт
+        assert Counting.calls == 1
+        mode = (await data(client))["mode"]
+        assert mode["cashier"] == "правило" and mode["model_calls_left"] == 0
+        assert (await data(client))["panel"]["accounts"]  # правило продолжило работу
+
+
+async def test_rate_limit_by_address():
+    async with stand(run_limit=2) as (_, client):
+        codes = [
+            (await client.post("/demo/run", json={"scenario": "нет"})).status_code
+            for _ in range(3)
+        ]
+        assert codes == [400, 400, 429]
+    async with stand(reset_limit=1) as (_, client):
+        assert (await client.post("/demo/reset", json={})).status_code == 200
+        assert (await client.post("/demo/reset", json={})).status_code == 429
+
+
+async def test_post_accepts_only_json_from_own_origin():
+    async with stand(run_limit=100) as (_, client):
+        body = {"scenario": "second_server"}
+        bad = [
+            client.post("/demo/run", content=b'{"scenario":"audit"}'),
+            client.post(
+                "/demo/run",
+                content=b'{"scenario":"audit"}',
+                headers={"Content-Type": "text/plain"},
+            ),
+            client.post(
+                "/demo/run", json=body, headers={"Origin": "https://evil.test"}
+            ),
+            client.post("/demo/run", json=body, headers={"Host": "evil.test"}),
+        ]
+        assert [(await r).status_code for r in bad] == [415, 415, 403, 403]
+        for payload in (
+            {"scenario": "rm -rf"},
+            {"scenario": "audit", "inn": "1"},
+            {"scenario": ["audit"]},
+            {},
+            [],
+        ):
+            response = await client.post("/demo/run", json=payload)
+            assert response.status_code == 400, payload
+        for payload in ({"run": "x"}, {"run": 5}, {"run": "a" * 32, "x": 1}):
+            response = await client.post("/demo/pay", json=payload)
+            assert response.status_code in (400, 404), payload
+        assert (await client.post("/demo/reset", json={"x": 1})).status_code == 400
+        big = await client.post("/demo/run", json={"scenario": "a" * 2000})
+        assert big.status_code == 413
+        ok = await client.post(
+            "/demo/run", json=body, headers={"Origin": "http://localhost:8000"}
+        )
+        assert ok.status_code == 200
+
+
+async def test_public_host_origin_is_allowed():
+    async with stand(public_host="demo.example.test") as (_, client):
+        response = await client.post(
+            "/demo/run",
+            json={"scenario": "second_server"},
+            headers={
+                "Host": "demo.example.test",
+                "Origin": "https://demo.example.test",
+            },
+        )
+        assert response.status_code == 200
+        wrong = await client.post(
+            "/demo/run",
+            json={"scenario": "second_server"},
+            headers={"Origin": "https://other.example.test"},
+        )
+        assert wrong.status_code == 403

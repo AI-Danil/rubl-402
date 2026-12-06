@@ -1,0 +1,201 @@
+"use strict";
+
+const WHO = {
+    agent: "Агент", gateway: "Шлюз", cashier: "Кассир", human: "Человек",
+    stub: "ЮKassa", auditor: "Ревизор", owner: "Владелец", system: "Стенд",
+};
+const STEP_PAUSE_MS = 140;
+let currentRun = null;
+let busy = false;
+
+function rubText(kopecks) {
+    const sign = kopecks < 0 ? "-" : "";
+    const value = Math.abs(kopecks);
+    const fraction = value % 100;
+    const cents = fraction ? "," + String(fraction).padStart(2, "0") : "";
+    return sign + Math.floor(value / 100) + cents + " ₽";
+}
+
+function element(tag, text, className) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    return node;
+}
+
+function timeText(iso) {
+    return new Date(iso).toLocaleTimeString("ru-RU", {hour12: false});
+}
+
+function updateRows(id, rows, draw) {
+    document.getElementById(id).replaceChildren(...rows.map(draw));
+    document.getElementById("no-" + id).hidden = rows.length > 0;
+}
+
+function renderOwner(data) {
+    const panel = data.panel;
+    document.getElementById("revenue").textContent = rubText(panel.revenue_today);
+    updateRows("calls", panel.mcp_calls, call => {
+        const row = document.createElement("tr");
+        const operation = element("td", call.tool, "mono");
+        operation.append(element("small", [call.actor, ...call.args].join(" · "), "details"));
+        row.append(element("td", timeText(call.created_at), "mono"), operation,
+            element("td", call.ok ? "Успех" : "Ошибка", call.ok ? "ok" : "error"));
+        return row;
+    });
+    updateRows("pending", data.pending_invoices, invoice => {
+        const row = document.createElement("tr");
+        row.append(element("td", "№ " + invoice.id), element("td", rubText(invoice.amount), "mono"));
+        return row;
+    });
+    updateRows("accounts", panel.accounts, account => {
+        const row = document.createElement("tr");
+        row.append(element("td", "№ " + account.id), element("td", rubText(account.balance), "mono"),
+            element("td", rubText(account.debt), account.debt ? "mono debt" : "mono"));
+        return row;
+    });
+    updateRows("events", panel.events, event => {
+        const item = document.createElement("li");
+        const time = element("time", timeText(event.created_at));
+        time.dateTime = event.created_at;
+        item.append(time, element("strong", event.kind), element("p", event.text));
+        return item;
+    });
+}
+
+async function post(path, body) {
+    const response = await fetch(path, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* тело не JSON */ }
+    if (response.status === 429) throw new Error("Слишком часто, подождите минуту");
+    if (!response.ok) throw new Error(data.error || "Стенд не ответил");
+    return data;
+}
+
+function setBusy(value) {
+    busy = value;
+    for (const button of document.querySelectorAll("[data-scenario], #pay, #reset")) {
+        button.disabled = value;
+    }
+}
+
+function drawStep(step) {
+    const item = document.createElement("li");
+    item.className = "step tone-" + (step.tone || "plain");
+    const body = document.createElement("div");
+    if (step.tool) {
+        const call = element("code", step.tool);
+        const line = document.createElement("div");
+        line.className = "step-call";
+        line.append(call);
+        if (step.args) line.append(element("span", step.args, "args"));
+        body.append(line);
+    }
+    if (step.text) body.append(element("p", step.text));
+    item.append(element("span", WHO[step.who] || step.who, "who"), body);
+    return item;
+}
+
+async function showSteps(steps) {
+    const feed = document.getElementById("feed");
+    const slow = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const step of steps) {
+        feed.append(drawStep(step));
+        document.getElementById("no-feed").hidden = true;
+        if (slow) await new Promise(resolve => window.setTimeout(resolve, STEP_PAUSE_MS));
+    }
+}
+
+function say(text, failed) {
+    const state = document.getElementById("state");
+    state.textContent = text;
+    state.style.color = failed ? "var(--warn)" : "";
+}
+
+async function finish(result) {
+    await showSteps(result.steps);
+    currentRun = result.state === "awaiting_payment" ? result.run : null;
+    document.getElementById("payrow").hidden = currentRun === null;
+    say(result.state === "failed" ? "Сценарий не прошёл" : result.state === "done" ? "Готово" : "Жду оплату человеком", result.state === "failed");
+}
+
+async function act(request) {
+    if (busy) return;
+    setBusy(true);
+    say("Выполняется…");
+    try {
+        await finish(await request());
+    } catch (error) {
+        say(error.message, true);
+    }
+    setBusy(false);
+    refresh();
+}
+
+function startScenario(name) {
+    act(() => {
+        document.getElementById("feed").replaceChildren();
+        document.getElementById("no-feed").hidden = true;
+        document.getElementById("payrow").hidden = true;
+        return post("/demo/run", {scenario: name});
+    });
+}
+
+async function reset() {
+    if (busy) return;
+    setBusy(true);
+    say("Сброс…");
+    try {
+        await post("/demo/reset", {});
+        currentRun = null;
+        document.getElementById("feed").replaceChildren();
+        document.getElementById("no-feed").hidden = false;
+        document.getElementById("payrow").hidden = true;
+        say("Стенд сброшен");
+    } catch (error) {
+        say(error.message, true);
+    }
+    setBusy(false);
+    refresh();
+}
+
+function selectTab(name) {
+    for (const id of ["agent", "owner"]) {
+        const selected = id === name;
+        const tab = document.getElementById("tab-" + id);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        document.getElementById("view-" + id).hidden = !selected;
+    }
+}
+
+async function refresh() {
+    try {
+        const response = await fetch("/demo/data.json", {cache: "no-store"});
+        if (!response.ok) throw new Error("нет данных");
+        const data = await response.json();
+        document.getElementById("mode-yookassa").textContent = "ЮKassa: " + data.mode.yookassa;
+        document.getElementById("mode-cashier").textContent = "Кассир: " + data.mode.cashier;
+        renderOwner(data);
+    } catch {
+        document.getElementById("mode-cashier").textContent = "Кассир: нет связи";
+    }
+}
+
+if (typeof document !== "undefined") {
+    for (const button of document.querySelectorAll("[data-scenario]")) {
+        button.addEventListener("click", () => startScenario(button.dataset.scenario));
+    }
+    document.getElementById("pay").addEventListener("click", () => {
+        if (currentRun) act(() => post("/demo/pay", {run: currentRun}));
+    });
+    document.getElementById("reset").addEventListener("click", reset);
+    document.getElementById("tab-agent").addEventListener("click", () => selectTab("agent"));
+    document.getElementById("tab-owner").addEventListener("click", () => selectTab("owner"));
+    refresh();
+    window.setInterval(() => { if (!busy) refresh(); }, 3000);
+}

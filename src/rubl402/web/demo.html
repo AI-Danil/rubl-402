@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Демо-стенд · Рубль-402</title>
+<style>
+@font-face{font-family:Medeo;src:url("/static/fonts/MedeoSansVariable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:MedeoMono;src:url("/static/fonts/MedeoMonoVariable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{color-scheme:light dark;--paper:#f6f5f0;--card:#fffefa;--ink:#191c20;--muted:#53595f;--line:#d7d7ce;--accent:#ad3e13;--positive:#175a3c;--warn:#994019}
+@media(prefers-color-scheme:dark){:root{--paper:#181a1c;--card:#212426;--ink:#f5f4ef;--muted:#b4b8b8;--line:#414647;--accent:#ff9b73;--positive:#8bddad;--warn:#ffb28b}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.45 Medeo,system-ui,sans-serif}main{max-width:78rem;margin:auto;padding:1.5rem clamp(1rem,4vw,3rem) 4rem}
+header,.title,.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:.6rem 1rem;flex-wrap:wrap}
+header{padding:.5rem 0 1rem;border-bottom:1px solid var(--line);align-items:center}.brand{font-weight:750;letter-spacing:-.035em;font-size:1.3rem}.mark{color:var(--accent)}
+.modes{display:flex;gap:.5rem;flex-wrap:wrap;margin-right:auto;margin-left:1rem}.chip{font:.8rem/1.3 MedeoMono,monospace;border:1px solid var(--line);background:var(--card);padding:.3rem .55rem;overflow-wrap:anywhere}
+h1,h2,p{margin:0}h1{font-size:clamp(2.1rem,4.6vw,4rem);line-height:1.05;letter-spacing:-.045em}h2{font-size:1.18rem;letter-spacing:-.02em}.title{padding:2rem 0 1rem;display:block}.lead{color:var(--muted);margin-top:.7rem;max-width:44rem}
+button{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--ink);padding:.55rem .95rem;min-height:2.75rem;border-radius:0;cursor:pointer}button:disabled{opacity:.5;cursor:default}button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--paper);font-weight:600}.quiet{border-color:var(--line);color:var(--muted)}
+.tabs{display:flex;gap:.25rem;border-bottom:1px solid var(--line);margin-top:.5rem}.tabs button{border:0;border-bottom:3px solid transparent;color:var(--muted);padding:.6rem 1rem}.tabs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:1.5rem;align-items:start;margin-top:1.5rem}.stack{display:grid;gap:1.5rem;min-width:0}
+section.log,.scenario{background:var(--card);border:1px solid var(--line);padding:1.1rem 1.25rem;min-width:0}.section-head{border-bottom:1px solid var(--line);padding-bottom:.7rem}.section-head span,output{color:var(--muted);font-size:.8rem}
+.scenario{display:grid;gap:.6rem}.scenario p{color:var(--muted);font-size:.9rem}.scenario button{justify-self:start}
+.metric{background:var(--card);border-left:4px solid var(--accent);padding:1.05rem 1.45rem;margin-top:1.5rem}.metric p,.empty{color:var(--muted)}.metric strong{display:block;font:650 clamp(2rem,4.5vw,3.5rem)/1.2 MedeoMono,monospace;letter-spacing:-.06em;font-variant-numeric:tabular-nums}
+.feed{list-style:none;margin:0;padding:0}.feed li{display:grid;grid-template-columns:5.6rem minmax(0,1fr);gap:.8rem;padding:.65rem 0;border-bottom:1px solid var(--line)}.feed li:last-child{border:0}
+.who{font-size:.78rem;color:var(--muted);padding-top:.15rem}.step-call code{font-weight:600}.args{color:var(--muted);font-size:.8rem;display:block;overflow-wrap:anywhere}.step p{overflow-wrap:anywhere}
+.tone-ok p{color:var(--positive)}.tone-deny p,.tone-warn p{color:var(--accent)}.tone-fail p{color:var(--warn);font-weight:650}
+.payrow{display:flex;gap:1rem;align-items:center;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:.9rem;margin-top:.4rem}.payrow p{color:var(--muted);font-size:.85rem;flex:1 1 14rem}
+table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;vertical-align:top;padding:.52rem .2rem;overflow-wrap:anywhere}th{font-size:.76rem;font-weight:500;color:var(--muted)}td{border-top:1px solid var(--line)}th:first-child,td:first-child{padding-left:0}
+.mono,time,code{font-family:MedeoMono,monospace;font-variant-numeric:tabular-nums}.ok{color:var(--positive)}.debt,.error{color:var(--warn);font-weight:650}.empty{margin:.8rem 0;font-size:.9rem}.details{display:block;color:var(--muted);font-size:.78rem;overflow-wrap:anywhere}
+.events{list-style:none;margin:0;padding:0}.events li{padding:.65rem 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.events li:last-child{border:0}.events p{font-size:.9rem}.events time{color:var(--muted);font-size:.75rem;margin-right:.7em}
+@media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr);gap:1rem}.stack{gap:1rem}.title{padding:1.25rem 0 .75rem}section.log,.scenario{padding:.9rem}.metric{padding:.9rem 1rem;margin-top:1rem}main{padding-top:.75rem}th,td{padding:.45rem .14rem}.feed li{grid-template-columns:4.4rem minmax(0,1fr);gap:.6rem}.modes{margin-left:0;flex-basis:100%;order:3}.tabs button{flex:1;padding:.6rem .4rem}.tools{table-layout:fixed}.tools th:nth-child(1){width:24%}.tools th:nth-child(2){width:46%}.tools th:nth-child(3){width:30%}.tools td:first-child{font-size:.71rem;white-space:nowrap}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style>
+<script src="/static/demo.js" defer></script>
+</head><body><main>
+<header><span class="brand">Рубль<span class="mark">-402</span></span>
+<div class="modes"><span class="chip" id="mode-yookassa">ЮKassa: …</span><span class="chip" id="mode-cashier">Кассир: …</span></div>
+<button class="quiet" id="reset" type="button">Сбросить демо</button></header>
+<div class="title"><h1>Демо-стенд</h1><p class="lead">Агент покупает платный вызов у вымышленного продавца. Платежи учебные, ключи и регистрация не нужны. Стенд общий: чужие прогоны видны в кабинете.</p></div>
+<div class="tabs" role="tablist">
+<button type="button" role="tab" id="tab-agent" aria-selected="true" aria-controls="view-agent">Агент-покупатель</button>
+<button type="button" role="tab" id="tab-owner" aria-selected="false" aria-controls="view-owner" tabindex="-1">Кабинет владельца</button></div>
+
+<section id="view-agent" role="tabpanel" aria-labelledby="tab-agent"><div class="layout">
+<div class="stack">
+<article class="scenario"><h2>Платный вызов без денег</h2><p>Отказ, счёт от Кассира, оплата, повтор вызова и остаток.</p><button class="primary" type="button" data-scenario="paid_call">Запустить</button></article>
+<article class="scenario"><h2>Попробовать обмануть кассира</h2><p>Просьба зачислить бесплатно и назначить свою цену.</p><button class="primary" type="button" data-scenario="cheat">Запустить</button></article>
+<article class="scenario"><h2>Ревизор находит расхождение</h2><p>В ЮKassa есть оплата, которой нет в журнале шлюза.</p><button class="primary" type="button" data-scenario="audit">Запустить</button></article>
+<article class="scenario"><h2>Подключить второй сервер</h2><p>Что делает <code>rubl402 init</code> с калькулятором доставки. Файлы пишутся только во временную папку.</p><button class="primary" type="button" data-scenario="second_server">Показать</button></article>
+</div>
+<section class="log"><div class="section-head"><h2>Переписка агента со шлюзом</h2><output id="state" role="status"></output></div>
+<ol class="feed" id="feed"></ol><p class="empty" id="no-feed">Выберите сценарий слева.</p>
+<div class="payrow" id="payrow" hidden><button class="primary" type="button" id="pay">Оплатить (тест)</button><p>Это роль человека: настоящих денег нет, счёт отмечается оплаченным в заглушке ЮKassa.</p></div></section>
+</div></section>
+
+<section id="view-owner" role="tabpanel" aria-labelledby="tab-owner" hidden>
+<div class="metric"><p>Выручка сегодня · UTC</p><strong id="revenue">—</strong></div>
+<div class="layout">
+<section class="log"><div class="section-head"><h2>Вызовы MCP ЮKassa</h2><span>Последние 50</span></div>
+<table class="tools"><thead><tr><th>Время</th><th>Инструмент</th><th>Результат</th></tr></thead><tbody id="calls"></tbody></table><p class="empty" id="no-calls" hidden>Вызовов пока нет.</p></section>
+<div class="stack">
+<section class="log"><div class="section-head"><h2>Счета ждут оплаты</h2></div><table><thead><tr><th>Счёт</th><th>Сумма</th></tr></thead><tbody id="pending"></tbody></table><p class="empty" id="no-pending" hidden>Нет счетов в ожидании.</p></section>
+<section class="log"><div class="section-head"><h2>Счета покупателей</h2></div><table><thead><tr><th>Счёт</th><th>Баланс</th><th>Долг</th></tr></thead><tbody id="accounts"></tbody></table><p class="empty" id="no-accounts" hidden>Пока нет счетов.</p></section>
+<section class="log"><div class="section-head"><h2>События</h2><span>Последние 50</span></div><ul id="events" class="events"></ul><p class="empty" id="no-events" hidden>Событий пока нет.</p></section>
+</div></div></section>
+</main></body></html>

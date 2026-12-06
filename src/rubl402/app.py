@@ -87,9 +87,8 @@ _PANEL_ARG_FIELDS = frozenset(
 )
 
 
-def _panel_routes(settings, ledger, wall, clock):
-    failures = RateLimiter(10, 60, clock)
-    expected = settings.panel_password.encode()
+def panel_safe_text(settings):
+    """Очистка текста для панели: секреты, идентификаторы, ссылки. Общая для /demo."""
     secrets = [
         v
         for v in (
@@ -107,6 +106,47 @@ def _panel_routes(settings, ledger, wall, clock):
         for secret in secrets:
             value = value.replace(secret, "…")
         return strip_links(_PANEL_REDACT.sub("…", value))[:500]
+
+    return safe_text
+
+
+def panel_payload(ledger, wall, safe_text):
+    """Данные панели владельца; тот же состав отдаёт /panel/data.json и /demo."""
+    midnight = wall().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    events = [
+        {
+            **row,
+            "kind": safe_text(row["kind"]),
+            "text": safe_text(row["text"]),
+            "created_at": row["created_at"].isoformat(),
+        }
+        for row in ledger.events(50)
+    ]
+    calls = []
+    for row in ledger.mcp_calls(50):
+        # В args бывают идентификаторы, корзина и ключ курсора. Показываем
+        # только безопасные имена полей, без значений и свободного текста.
+        calls.append(
+            {
+                "actor": safe_text(row["actor"]),
+                "tool": safe_text(row["tool"]),
+                "args": sorted(_PANEL_ARG_FIELDS.intersection(row["args"])),
+                "ok": row["ok"],
+                "created_at": row["created_at"].isoformat(),
+            }
+        )
+    return {
+        "revenue_today": ledger.revenue(midnight),
+        "accounts": ledger.accounts(),
+        "events": events,
+        "mcp_calls": calls,
+    }
+
+
+def _panel_routes(settings, ledger, wall, clock):
+    failures = RateLimiter(10, 60, clock)
+    expected = settings.panel_password.encode()
+    safe_text = panel_safe_text(settings)
 
     def access(request):
         if not expected:
@@ -149,40 +189,7 @@ def _panel_routes(settings, ledger, wall, clock):
         denied = access(request)
         if denied is not None:
             return denied
-        midnight = (
-            wall().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-        )
-        events = [
-            {
-                **row,
-                "kind": safe_text(row["kind"]),
-                "text": safe_text(row["text"]),
-                "created_at": row["created_at"].isoformat(),
-            }
-            for row in ledger.events(50)
-        ]
-        calls = []
-        for row in ledger.mcp_calls(50):
-            # В args бывают идентификаторы, корзина и ключ курсора. Показываем
-            # только безопасные имена полей, без значений и свободного текста.
-            calls.append(
-                {
-                    "actor": safe_text(row["actor"]),
-                    "tool": safe_text(row["tool"]),
-                    "args": sorted(_PANEL_ARG_FIELDS.intersection(row["args"])),
-                    "ok": row["ok"],
-                    "created_at": row["created_at"].isoformat(),
-                }
-            )
-        return JSONResponse(
-            {
-                "revenue_today": ledger.revenue(midnight),
-                "accounts": ledger.accounts(),
-                "events": events,
-                "mcp_calls": calls,
-            },
-            headers=_HEADERS,
-        )
+        return JSONResponse(panel_payload(ledger, wall, safe_text), headers=_HEADERS)
 
     return [
         Route("/panel", page),
