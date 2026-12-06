@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import secrets
+import shlex
 import shutil
 import sys
 import tempfile
@@ -43,6 +44,11 @@ from rubl402.app import (
 from rubl402.auth import RateLimiter, address_key, hash_key, new_key
 from rubl402.cashier import own_prefix
 from rubl402.config import Settings
+from rubl402.demo.probe import (
+    Examples,
+    ProbeError,
+    probe_catalog,
+)
 from rubl402.demo.yookassa_server import build_app as build_stub_app
 from rubl402.demo.yookassa_stub import FakeYooKassa
 from rubl402.gateway import UPSTREAM_TIMEOUT_S
@@ -50,7 +56,8 @@ from rubl402.llm import LLM, LLMUnavailable, OpenAICompatLLM
 from rubl402.money import rub_text
 from rubl402.onboard import propose_prices, select_tools
 from rubl402.prices import load_prices, save_prices
-from rubl402.upstream import McpUpstream
+from rubl402.textsafe import clean_model_text
+from rubl402.upstream import McpUpstream, ToolDef
 
 _log = logging.getLogger(__name__)
 
@@ -72,6 +79,14 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SELLER_DIR = REPO_ROOT / "examples" / "demo_seller"
 SHIPPING_DIR = REPO_ROOT / "examples" / "shipping_seller"
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
+# Внутренние имена примеров продавцов: форма принимает только их (и, при
+# локальном запуске, настоящие адреса примеров), а не произвольный локальный адрес.
+EXAMPLE_NAMES = {"seller": "seller.demo.internal", "shipping": "shipping.demo.internal"}
+PROBE_MAX_TOOLS = 30
+PROBE_NAME_LEN = 64
+PROBE_DESCRIPTION_LEN = 160
+PROBE_PRICING_TIMEOUT_S = 20
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _LOCAL_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 _LOCAL_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
 
@@ -228,6 +243,7 @@ class DemoStand:
         run_limit: int = 12,
         reset_limit: int = 3,
         data_limit: int = 120,
+        probe_limit: int = 4,
         wall: Callable[[], datetime] | None = None,
     ) -> None:
         self._llm_config = llm if llm_cap > 0 else None
@@ -238,6 +254,10 @@ class DemoStand:
         self._run_limit = RateLimiter(run_limit, 60)
         self._reset_limit = RateLimiter(reset_limit, 60)
         self._data_limit = RateLimiter(data_limit, 60)
+        # форма ходит по чужому адресу: предел строже, чем у сценариев
+        self._probe_limit = RateLimiter(probe_limit, 60)
+        self._probe_busy = asyncio.Lock()
+        self._local = bind_host in ("127.0.0.1", "localhost", "::1") and not public_host
         base = _public_base(Settings(public_host=public_host), bind_host, bind_port)
         self._hosts = list(_LOCAL_HOSTS)
         self._origins = list(_LOCAL_ORIGINS)
@@ -261,6 +281,7 @@ class DemoStand:
                 Route("/demo/run", self._run, methods=["POST"]),
                 Route("/demo/pay", self._pay, methods=["POST"]),
                 Route("/demo/reset", self._reset, methods=["POST"]),
+                Route("/demo/probe", self._probe, methods=["POST"]),
                 Route("/static/demo.js", self._script),
             ]
         )
@@ -498,8 +519,94 @@ class DemoStand:
                 "mode": self.mode(),
                 "panel": panel_payload(stack.ledger, self._wall, safe),
                 "pending_invoices": pending,
+                "example": self._example_url(),
             }
         )
+
+    def _example_url(self) -> str:
+        if self._local and self._shipping is not None:
+            return f"http://127.0.0.1:{self._shipping[2]}/mcp"
+        return f"http://{EXAMPLE_NAMES['shipping']}/mcp"
+
+    def _examples(self) -> Examples:
+        ports = {"seller": self._seller[2], "shipping": self._shipping[2]}
+        return Examples(
+            {EXAMPLE_NAMES[k]: v for k, v in ports.items()},
+            frozenset(ports.values()) if self._local else frozenset(),
+        )
+
+    async def _probe(self, request: Request) -> Response:
+        if (denied := self._limited(request, self._probe_limit)) is not None:
+            return denied
+        body = await self._body(request, {"url"})
+        if isinstance(body, Response):
+            return body
+        if self._probe_busy.locked():
+            return self._json(
+                {"error": "Идёт другая проверка, повторите через несколько секунд"}, 409
+            )
+        async with self._probe_busy:
+            try:
+                _, tools = await probe_catalog(body["url"], examples=self._examples())
+            except ProbeError as exc:
+                return self._json({"error": exc.message}, 422)
+            return self._json(await self._propose(body["url"], tools))
+
+    async def _propose(self, url: str, tools: list[ToolDef]) -> dict:
+        """Прайс той же логикой, что `rubl402 init`: модель в пределах потолка, иначе правило."""
+        valid, skipped = select_tools(tools)
+        shown = [
+            ToolDef(t.name, clean_model_text(t.description or "", 300), {})
+            for t in valid[:PROBE_MAX_TOOLS]
+        ]
+        safe = panel_safe_text(self.stack.settings)
+        llm = (
+            self.capped if self.capped is not None and self.capped.left() > 0 else None
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                async with asyncio.timeout(PROBE_PRICING_TIMEOUT_S):
+                    prices = await propose_prices(llm, shown)
+            except TimeoutError:
+                prices = await propose_prices(None, shown)
+        sources = {}
+        for line in out.getvalue().splitlines()[1:]:
+            parts = line.rsplit(" | ", 2)
+            if len(parts) == 3:
+                sources[parts[0]] = parts[2]
+        rows = []
+        for tool in shown:
+            name = tool.name[:PROBE_NAME_LEN]
+            rows.append(
+                {
+                    "name": name
+                    if _SAFE_NAME.fullmatch(name)
+                    else safe(clean_model_text(name, PROBE_NAME_LEN)),
+                    "description": safe(
+                        clean_model_text(tool.description or "", PROBE_DESCRIPTION_LEN)
+                    ),
+                    "price": prices.tools[tool.name],
+                    "source": sources.get(tool.name, "по умолчанию"),
+                }
+            )
+        quoted = shlex.quote(url)
+        commands = "\n".join(
+            [
+                f"uv run rubl402 init --upstream {quoted} --output prices.json --yes",
+                f"export UPSTREAM_URL={quoted}",
+                "export PRICES_PATH=prices.json",
+                "uv run rubl402 serve",
+            ]
+        )
+        return {
+            "url": url,
+            "cashier": "модель" if llm is not None else "правило",
+            "tools": rows,
+            "skipped": len(skipped),
+            "truncated": len(valid) > PROBE_MAX_TOOLS,
+            "commands": commands,
+        }
 
     async def _run(self, request: Request) -> Response:
         if (denied := self._limited(request, self._run_limit)) is not None:

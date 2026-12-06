@@ -40,10 +40,20 @@ class Upstream(Protocol):
 
 
 class McpUpstream:
-    def __init__(self, url: str, token: str | None, *, timeout: float) -> None:
+    def __init__(
+        self,
+        url: str,
+        token: str | None,
+        *,
+        timeout: float,
+        transport: httpx2.AsyncBaseTransport | None = None,
+    ) -> None:
         self._url = url
         self._token = token or None
         self._timeout = timeout
+        # свой транспорт нужен только форме демо-стенда: он закрепляет адрес
+        # подключения; со своим транспортом httpx2 не читает прокси из окружения
+        self._transport = transport
 
     def _safe(self, exc: BaseException) -> str:
         text = f"{type(exc).__name__}: {exc}"
@@ -69,6 +79,7 @@ class McpUpstream:
                     timeout=httpx2.Timeout(self._timeout),
                     # токен продавца не должен уйти на чужой адрес по перенаправлению
                     follow_redirects=False,
+                    transport=self._transport,
                     event_hooks={"request": [check_target]},
                 ) as http,
                 streamable_http_client(url=self._url, http_client=http) as (

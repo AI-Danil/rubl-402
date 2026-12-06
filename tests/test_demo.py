@@ -69,7 +69,7 @@ async def test_demo_is_absent_in_ordinary_mode(tmp_path):
     ):
         for path in ("/demo", "/demo/data.json", "/static/demo.js"):
             assert (await client.get(path)).status_code == 404
-        for path in ("/demo/run", "/demo/pay", "/demo/reset"):
+        for path in ("/demo/run", "/demo/pay", "/demo/reset", "/demo/probe"):
             response = await client.post(path, json={"scenario": "paid_call"})
             assert response.status_code in (404, 405)
 

@@ -164,12 +164,70 @@ async function reset() {
 }
 
 function selectTab(name) {
-    for (const id of ["agent", "owner"]) {
+    for (const id of ["agent", "owner", "connect"]) {
         const selected = id === name;
         const tab = document.getElementById("tab-" + id);
         tab.setAttribute("aria-selected", String(selected));
         tab.tabIndex = selected ? 0 : -1;
         document.getElementById("view-" + id).hidden = !selected;
+    }
+}
+
+let probing = false;
+let exampleUrl = "";
+
+function probeSay(text, failed) {
+    const state = document.getElementById("probe-state");
+    state.textContent = text;
+    state.style.color = failed ? "var(--warn)" : "";
+}
+
+function showPrices(result) {
+    document.getElementById("probe-mode").textContent = "Кассир: " + result.cashier;
+    document.getElementById("probe-rows").replaceChildren(...result.tools.map(tool => {
+        const row = document.createElement("tr");
+        const name = element("td", tool.name, "mono");
+        if (tool.description) name.append(element("small", tool.description, "details"));
+        const price = element("td", rubText(tool.price), "mono");
+        price.append(element("span", tool.source, "src"));
+        row.append(name, price);
+        return row;
+    }));
+    const notes = [];
+    if (result.skipped) notes.push("Пропущено инструментов с недопустимыми именами: " + result.skipped + ".");
+    if (result.truncated) notes.push("Показаны первые инструменты каталога.");
+    const note = document.getElementById("probe-note");
+    note.textContent = notes.join(" ");
+    note.hidden = notes.length === 0;
+    document.getElementById("probe-commands").textContent = result.commands;
+    document.getElementById("copy-state").textContent = "";
+    document.getElementById("probe-result").hidden = false;
+}
+
+async function probe(event) {
+    event.preventDefault();
+    if (probing) return;
+    probing = true;
+    document.getElementById("probe-go").disabled = true;
+    document.getElementById("probe-result").hidden = true;
+    probeSay("Читаю каталог…");
+    try {
+        showPrices(await post("/demo/probe", {url: document.getElementById("probe-url").value.trim()}));
+        probeSay("Готово");
+    } catch (error) {
+        probeSay(error.message, true);
+    }
+    probing = false;
+    document.getElementById("probe-go").disabled = false;
+}
+
+async function copyCommands() {
+    const state = document.getElementById("copy-state");
+    try {
+        await navigator.clipboard.writeText(document.getElementById("probe-commands").textContent);
+        state.textContent = "Скопировано";
+    } catch {
+        state.textContent = "Выделите текст и скопируйте вручную";
     }
 }
 
@@ -180,6 +238,7 @@ async function refresh() {
         const data = await response.json();
         document.getElementById("mode-yookassa").textContent = "ЮKassa: " + data.mode.yookassa;
         document.getElementById("mode-cashier").textContent = "Кассир: " + data.mode.cashier;
+        if (data.example) exampleUrl = data.example;
         renderOwner(data);
     } catch {
         document.getElementById("mode-cashier").textContent = "Кассир: нет связи";
@@ -196,6 +255,15 @@ if (typeof document !== "undefined") {
     document.getElementById("reset").addEventListener("click", reset);
     document.getElementById("tab-agent").addEventListener("click", () => selectTab("agent"));
     document.getElementById("tab-owner").addEventListener("click", () => selectTab("owner"));
+    document.getElementById("tab-connect").addEventListener("click", () => selectTab("connect"));
+    for (const button of document.querySelectorAll("[data-goto]")) {
+        button.addEventListener("click", () => selectTab(button.dataset.goto));
+    }
+    document.getElementById("probe-form").addEventListener("submit", probe);
+    document.getElementById("probe-example").addEventListener("click", () => {
+        if (exampleUrl) document.getElementById("probe-url").value = exampleUrl;
+    });
+    document.getElementById("probe-copy").addEventListener("click", copyCommands);
     refresh();
     window.setInterval(() => { if (!busy) refresh(); }, 3000);
 }
