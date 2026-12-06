@@ -1,20 +1,49 @@
 {
   "v": 5,
-  "createdOnFiles": {"v": 1, "at": "2026-11-17T15:30:00Z"},
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-11-17T15:30:00Z"
+  },
   "lists": "css",
-  "format": {"v": 1, "shared": ["project/deck.css"]},
+  "format": {
+    "v": 1,
+    "shared": [
+      "deck.css",
+      "screen.css"
+    ]
+  },
   "title": "Рубль-402 — защита",
   "cover": "cover",
-  "order": ["cover", "problem", "solution", "demo", "how", "model", "money", "before", "scale", "final"],
+  "order": [
+    "cover",
+    "problem",
+    "solution",
+    "demo",
+    "how",
+    "model",
+    "money",
+    "before",
+    "scale",
+    "final"
+  ],
   "sections": {
-    "s1": {"description": "Проблема и решение: агенту нечем платить в рублях, шлюз делает сервер платным одной командой.", "start": "cover"},
-    "s2": {"description": "Демо: путь от ответа «нужна оплата» до оплаченного вызова и три замера.", "start": "demo"},
-    "s3": {"description": "Устройство: где работает MCP ЮKassa, что делает модель и что решает код.", "start": "how"},
-    "s4": {"description": "Бизнес: экономика продавца, сокращение пути до оплаты, масштаб и защита, итог.", "start": "money"}
+    "s1": {
+      "description": "Проблема и решение: агенту нечем платить в рублях, шлюз делает сервер платным одной командой.",
+      "start": "cover"
+    },
+    "s2": {
+      "description": "Демо: выставление счёта в тестовом магазине, локальная проверка зачисления и результаты замеров.",
+      "start": "demo"
+    },
+    "s3": {
+      "description": "Устройство: где работает MCP ЮKassa, что делает модель и что решает код.",
+      "start": "how"
+    },
+    "s4": {
+      "description": "Бизнес: экономика продавца, сокращение пути до оплаты, масштаб и защита, итог.",
+      "start": "money"
+    }
   },
-  "faces": {
-    "medeo-sans": {"family": "Medeo Sans", "src": "/_blob/fa44b8db75512fd0968db39140c77d83"},
-    "medeo-mono": {"family": "Medeo Mono", "src": "/_blob/8cfeef1e9eb4348c0989364ed56060ca"}
-  },
+  "faces": {},
   "designSystems": []
 }

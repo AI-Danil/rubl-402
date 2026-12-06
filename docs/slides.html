@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Рубль-402 · Данил Минкин</title><style>body { font-family: 'Medeo Sans', Arial, sans-serif; color: #12171C; }
+
+section { padding: 128px; background: #F5F3EE; display: flex; flex-direction: column; gap: 56px; }
+section.dark { background: #12171C; color: #F5F3EE; }
+section.accent { background: #F25C2A; color: #12171C; }
+section.spread { justify-content: space-between; }
+
+h1 { font-size: 168px; font-weight: 700; line-height: 1; letter-spacing: -4px; }
+h2 { font-size: 72px; font-weight: 650; line-height: 1.1; letter-spacing: -1px; }
+h3 { font-size: 40px; font-weight: 650; line-height: 1.2; }
+p { font-size: 32px; line-height: 1.4; }
+
+.eyebrow { font-family: 'Medeo Mono', 'Courier New', monospace; font-size: 26px; line-height: 1.3; color: #B8400F; letter-spacing: 1px; }
+.dark .eyebrow { color: #F7936B; }
+.accent .eyebrow { color: #12171C; }
+.lead { font-size: 48px; line-height: 1.25; font-weight: 500; }
+.muted { font-size: 28px; line-height: 1.4; color: #55606B; }
+.dark .muted { color: #AEB8C2; }
+.accent .muted { color: #2A1A12; }
+.statement { font-size: 40px; line-height: 1.25; font-weight: 650; }
+
+.group { display: flex; flex-direction: column; gap: 32px; }
+.row { display: flex; gap: 32px; }
+.col { flex: 1; display: flex; flex-direction: column; gap: 32px; }
+
+.card { flex: 1; background: #FBFAF7; border: 2px solid #DDD8CE; border-radius: 24px; padding: 40px; display: flex; flex-direction: column; gap: 20px; }
+.card .tag { font-family: 'Medeo Mono', 'Courier New', monospace; font-size: 28px; line-height: 1.2; color: #B8400F; }
+.card .text { font-size: 30px; line-height: 1.4; color: #3A444E; }
+.card.ink { background: #12171C; border-color: #12171C; color: #F5F3EE; }
+.card.ink .tag { color: #F7936B; }
+.card.ink .text { color: #D5DBE1; }
+
+.metric { flex: 1; display: flex; flex-direction: column; gap: 20px; }
+.metric .value { font-family: 'Medeo Mono', 'Courier New', monospace; font-size: 104px; line-height: 1; font-weight: 700; letter-spacing: -2px; }
+.metric .label { font-size: 30px; line-height: 1.35; }
+.money .value { color: #B8400F; }
+
+.flow { display: flex; align-items: center; gap: 20px; }
+.box { width: 212px; background: #FBFAF7; border: 2px solid #12171C; border-radius: 16px; padding: 24px 16px; }
+.box .name { font-size: 26px; line-height: 1.25; font-weight: 650; text-align: center; }
+.box.hot { background: #F25C2A; }
+.chips { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.chip { background: #E9E5DB; border-radius: 12px; padding: 16px 20px; }
+.chip .name { font-size: 26px; line-height: 1.25; }
+
+table { font-size: 28px; color: #12171C; }
+.tools td { padding: 12px 16px; }
+
+.steps { display: flex; gap: 32px; }
+.step { flex: 1; display: flex; flex-direction: column; gap: 20px; border-top: 6px solid #F25C2A; padding: 32px 0 0 0; }
+.step .n { font-family: 'Medeo Mono', 'Courier New', monospace; font-size: 72px; line-height: 1; font-weight: 700; color: #B8400F; }
+.step .text { font-size: 32px; line-height: 1.4; color: #3A444E; }
+
+.bullets { font-size: 30px; line-height: 1.45; color: #3A444E; }
+.dark .bullets { color: #D5DBE1; }
+
+@keyframes rise { from { opacity: 0; transform: translate(0px, 24px); } to { opacity: 1; transform: translate(0px, 0px); } }
+.rise { animation: rise 420ms ease-out both; animation-delay: calc(var(--i) * 120ms); }
+*{box-sizing:border-box}
+body,h1,h2,h3,p,ul{margin:0}
+body{background:#12171c;font-family:Arial,"Helvetica Neue",sans-serif}
+section{width:1600px;min-height:900px;padding:74px 90px;gap:40px;position:relative}
+h1{font-size:132px}h2{font-size:66px;line-height:1.06}h3{font-size:38px}
+p{font-size:30px}
+.card,.col,.metric,.step{min-width:0}
+.card{padding:30px}
+.metric .value{font-size:76px}
+.group,.row,.col{gap:24px}
+.flow{gap:12px}
+.box{width:auto;flex:1}
+.flow x-shape{width:28px!important;height:3px!important;flex-shrink:0;position:relative}
+.flow x-shape::after{content:"";position:absolute;right:0;top:-5px;width:10px;height:10px;border:solid #12171c;border-width:3px 3px 0 0;transform:rotate(45deg)}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:20px;border-bottom:2px solid #d4cec2}
+.tools{font-size:24px}.tools td,.tools th{padding:10px 12px}.tools td:first-child{font-family:monospace}
+a{color:inherit;text-underline-offset:0.14em}
+ul{padding-left:1.05em}
+.metrics-note{font-size:26px}
+.showing{overflow:hidden}
+.showing main{height:calc(100dvh - 52px);display:grid;place-items:center}
+.showing section{position:absolute;top:calc(50% - 26px);left:50%;height:900px;transform:translate(-50%,-50%) scale(var(--scale));transform-origin:center}
+.showing section[hidden],nav[hidden]{display:none}
+nav{position:fixed;bottom:0;height:52px;left:0;right:0;display:flex;align-items:center;justify-content:center;color:#f5f3ee;gap:10px}
+nav button{background:transparent;border:1px solid #67707a;border-radius:5px;color:inherit;font:20px Arial;padding:3px 14px;cursor:pointer}nav button:disabled{opacity:.35;cursor:auto}nav button:focus-visible,a:focus-visible{outline:3px solid #f7936b;outline-offset:3px}output{font:15px ui-monospace,monospace}
+@media(max-width:720px) and (orientation:portrait){.showing{overflow:auto}.showing main{display:block;height:auto}.showing section{position:static;transform:none;width:100%;height:auto;min-height:calc(100dvh - 52px);padding:28px 20px;margin-bottom:52px;gap:24px}.row,.steps{flex-direction:column}.col,.group,.card,.step{gap:12px}.step,.card{padding:16px}.eyebrow,.card .tag,.muted,.metrics-note{font-size:14px}.box{padding:10px 4px}.flow{gap:4px}.box .name,.chip .name,.tools,.tools td,.tools th{font-size:13px}.tools td,.tools th{padding:8px 2px}h1{font-size:58px;letter-spacing:-2px}h2{font-size:33px}h3,.lead,.statement,.metric .value,.step .n{font-size:25px}.card .text,.step .text,p,.metric .label,.bullets{font-size:18px}.metric{gap:4px}table{font-size:15px!important}td,th{padding:6px}.flow x-shape{width:14px!important}.chips{gap:6px}.chip{padding:8px}nav{background:#12171c}}
+@media(prefers-reduced-motion:reduce){.rise{animation:none}}
+@page{size:1600px 900px;margin:0}
+@media print{html,body,.showing{width:1600px;overflow:visible}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.showing main{display:block;height:auto}.showing section,.showing section[hidden],section{display:flex!important;position:relative;left:auto;top:auto;transform:none;width:1600px;height:900px;min-height:900px;margin:0;break-inside:avoid-page;break-after:page}.showing section:last-child{break-after:auto}nav{display:none!important}.rise{animation:none!important}}
+@media(min-width:721px), print {
+  #model{gap:24px}
+  #model .card{padding:22px 26px;gap:12px}
+  #model .card .text{font-size:27px;line-height:1.25}
+  #model .muted{font-size:25px}
+}
+</style></head>
+<body><main aria-label="Презентация"><section id="cover" class="dark spread" data-transition="fade">
+<p class="eyebrow">Хакатон «Агентизация платежей с MCP ЮKassa» · трек «Интегратор»</p>
+<div class="group">
+<h1>Рубль-402</h1>
+<p class="lead">Рублёвая оплата за вызов инструмента MCP</p>
+</div>
+<p class="muted">Данил Минкин · 6 декабря 2026</p>
+
+</section>
+
+<section id="problem" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Проблема</p>
+<h2>У сервисов появился покупатель, который не вводит карту</h2>
+</div>
+<div class="row">
+<div class="card rise" style="--i:0"><p class="tag">покупатель</p><h3>ИИ-агент</h3><p class="text">Покупателю нужен один ответ. Если для этого требуется открыть кабинет, оплатить тариф и передать ключ, агент останавливается.</p></div>
+<div class="card rise" style="--i:1"><p class="tag">рынок</p><h3>Оплата за вызов</h3><p class="text">x402 описывает расчёт между программами. Клиенту ЮKassa нужен такой сценарий в рублях с подтверждением человека.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">продавец</p><h3>Биллинг своими руками</h3><p class="text">Нужно связать оплату с покупателем, вести баланс и разбирать повторы. Для каждого нового инструмента добавляется цена.</p></div>
+</div>
+
+</section>
+
+<section id="solution" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Решение</p>
+<h2>Как покупатель получает платный ответ</h2>
+</div>
+<div class="steps">
+<div class="step rise" style="--i:0"><p class="n">1</p><h3>Прайс продавца</h3><p class="text">Продавец ставит шлюз перед своим MCP-сервером и задаёт цену за вызов инструмента.</p></div>
+<div class="step rise" style="--i:1"><p class="n">2</p><h3>«Нужна оплата»</h3><p class="text">При нулевом балансе шлюз сообщает цену. Агент запрашивает пополнение и получает ссылку на счёт ЮKassa.</p></div>
+<div class="step rise" style="--i:2"><p class="n">3</p><h3>Одна оплата</h3><p class="text">Человек оплачивает пакет. Шлюз проверяет платёж, затем списывает с баланса цену каждого успешного вызова.</p></div>
+</div>
+
+</section>
+
+<section id="demo" class="accent spread">
+<p class="eyebrow">Демо · 2 минуты</p>
+<h1>От запроса до счёта</h1>
+<div class="row">
+<div class="metric"><p class="value">100 ₽</p><p class="label">один счёт в тестовом магазине. Справка стоит 15 ₽</p></div>
+<div class="metric"><p class="value">0 ₽</p><p class="label">зачислено по живому счёту. Статус на показанном срезе — pending</p></div>
+<div class="metric"><p class="value">6 из 10</p><p class="label">расхождений закрыты автоматически на стенде с поддельным магазином</p></div>
+</div>
+</section>
+
+<section id="how" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Как устроено</p>
+<h2>Как шлюз проверяет оплату</h2>
+</div>
+<div class="row">
+<div class="col">
+<div class="flow">
+<div class="box"><p class="name">Агент покупателя</p></div>
+<x-shape kind="arrow-right" style="width:48px; height:24px; background:#12171C"></x-shape>
+<div class="box hot"><p class="name">Шлюз «Рубль-402»</p></div>
+<x-shape kind="arrow-right" style="width:48px; height:24px; background:#12171C"></x-shape>
+<div class="box"><p class="name">Сервер продавца</p></div>
+</div>
+<div class="chips">
+<div class="chip"><p class="name">Кассир — пополнение</p></div>
+<div class="chip"><p class="name">Ревизор — сверка</p></div>
+<div class="chip"><p class="name">Журнал — баланс</p></div>
+<div class="chip"><p class="name">MCP ЮKassa</p></div>
+</div>
+<p class="statement">В живом журнале — создание счёта и проверка его статуса.</p>
+</div>
+<div class="col">
+<table class="tools">
+<tr><th style="width:38%">Инструмент</th><th>Зачем</th></tr>
+<tr><td>create_payment</td><td>прямой платёж¹</td></tr>
+<tr><td>get_payment</td><td>проверка оплаты</td></tr>
+<tr><td>get_payments</td><td>Ревизор ищет платежи без записи</td></tr>
+<tr><td>get_refund</td><td>Ревизор проверяет возврат</td></tr>
+<tr><td>get_refunds</td><td>список возвратов¹</td></tr>
+<tr><td>create_invoice</td><td>Кассир выставляет счёт</td></tr>
+<tr><td>get_invoice</td><td>проверка оплаты счёта</td></tr>
+</table><p class="muted metrics-note">¹ В тестовом магазине прямому платежу нужен чек, а список возвратов недоступен. Эти операции показаны на заглушке.</p>
+</div>
+</div>
+
+</section>
+
+<section id="model" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Агенты</p>
+<h2>Что делает модель, а что — код</h2>
+</div>
+<div class="row">
+<div class="card"><p class="tag">Кассир · 20 фраз</p><h3>19 верных ответов с моделью</h3><p class="text">Резервное правило дало 7 из 20. Для 30 справок по 15 ₽ модель ошиблась и выбрала пакет на 300 ₽.</p></div>
+<div class="card"><p class="tag">Метод замера</p><h3>16 пополнений, 4 вопроса</h3><p class="text">На каждую фразу — один прогон в каждом режиме. Модель живая, магазин на заглушке. Выборка синтетическая.</p></div>
+</div>
+<div class="row">
+<div class="card ink"><p class="tag">Ревизор</p><p class="text">Код сверяет платежи и возвраты. Модель получает обезличенный отчёт по находкам.</p></div>
+<div class="card ink"><p class="tag">с владельцем</p><p class="text">Решение о компенсации выше порога принимает владелец.</p></div>
+</div>
+<p class="muted">Модель задаётся переменными окружения. Подходит OpenAI-совместимый API, включая YandexGPT, DeepSeek, Qwen и локальные модели.</p>
+
+</section>
+
+<section id="money" class="money" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Экономика</p>
+<h2>Сколько остаётся продавцу</h2>
+</div>
+<div class="row">
+<div class="metric rise" style="--i:0"><p class="value">300 ₽</p><p class="label">цена пакета в расчётном примере</p></div>
+<div class="metric rise" style="--i:1"><p class="value">0,013 ₽</p><p class="label">стоимость модели на пополнение по тарифу и фактическим токенам</p></div>
+<div class="metric rise" style="--i:2"><p class="value">287,18 ₽</p><p class="label">из 300 ₽ после комиссии 4,27 % и работы модели при пополнении</p></div>
+</div>
+<p class="muted">Среднее по 16 пополнениям — 1 315,9 токена, максимум — 1 907. При постоянных расходах 620 ₽ в месяц расчётная точка покрытия — 44 вызова по 15 ₽. Себестоимость работы самого инструмента в расчёт не входит.</p>
+
+</section>
+
+<section id="before">
+<div class="group"><p class="eyebrow">Другой продавец</p><h2>Первый платный расчёт доставки</h2></div>
+<table style="font-size:31px">
+<tr><th>От запуска настройки</th><th>С моделью</th><th>По правилу</th></tr>
+<tr><td>До записи прайса</td><td>3,684 с</td><td>2,003 с</td></tr>
+<tr><td>До ответа покупателю</td><td>3,745 с</td><td>2,062 с</td></tr>
+<tr><td>Цена вызова shipping_quote</td><td>1 ₽</td><td>5 ₽</td></tr>
+</table>
+<p class="statement">Котировка на груз 3 кг — 370 ₽ в обоих режимах.</p>
+<p class="muted">Один прогон на режим. Сервер продавца уже работал, на балансе было 1 000 ₽. Время установки и оплаты человеком в замер не входит.</p>
+</section>
+
+<section id="scale" data-transition="fade">
+<div class="group">
+<p class="eyebrow">Масштаб и безопасность</p>
+<h2>109,5 платного ответа в секунду</h2>
+</div>
+<div class="row">
+<div class="card"><p class="tag">16 запросов одновременно</p><h3>200 ответов из 200</h3><p class="text">95 % успешных вызовов уложились в 244 мс. Один процесс, SQLite на диске и локальный MCP продавца.</p></div>
+<div class="card"><p class="tag">200 запросов одновременно</p><h3>64 ответа, 136 отказов</h3><p class="text">При превышении лимита шлюз ответил «занято». Тест проверил балансы после всех вызовов.</p></div>
+</div>
+<div class="group">
+<p class="muted">В замере у каждого покупателя уже был баланс. ЮKassa и модель в измеряемом вызове не участвовали. Для общего сервиса понадобятся раздельные данные продавцов и перенос хранения в PostgreSQL.</p>
+</div>
+
+</section>
+
+<section id="final" class="dark spread">
+<p class="eyebrow">Итог</p>
+<div class="group">
+<h2>Один пакет оплачивает серию вызовов</h2>
+<ul class="bullets">
+<li>Живой тестовый магазин выставил покупателю счёт на 100 ₽.</li>
+<li>На локальном стенде проверены возвраты, все семь инструментов MCP и подключение второго продавца.</li>
+<li>582 теста прошли перед упаковкой. Следующий шаг — пилот с продавцом на его сервере и тарифах.</li>
+</ul>
+</div>
+<p class="lead"><a href="https://github.com/AI-Danil/rubl-402">github.com/AI-Danil/rubl-402</a></p>
+</section>
+</main>
+<nav hidden aria-label="Управление показом"><button type="button" id="prev" aria-label="Предыдущий слайд">←</button><output aria-live="polite"></output><button type="button" id="next" aria-label="Следующий слайд">→</button></nav>
+<script>
+const slides = [...document.querySelectorAll("section")], prev = document.querySelector("#prev"), next = document.querySelector("#next");
+let index = 0;
+function display() {
+  const chosen = slides.findIndex(slide => "#" + slide.id === location.hash);
+  index = Math.max(0, chosen);
+  slides.forEach((slide, n) => { slide.hidden = n !== index; });
+  document.querySelector("output").textContent = (index + 1) + " / " + slides.length;
+  prev.disabled = index === 0; next.disabled = index === slides.length - 1;
+}
+function go(n) { location.hash = slides[Math.min(slides.length - 1, Math.max(0, n))].id; }
+prev.onclick = () => go(index - 1); next.onclick = () => go(index + 1);
+window.addEventListener("hashchange", display);
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || (e.key === " " && e.target.matches("button,a"))) return;
+  const dest = { ArrowRight: index+1, PageDown: index+1, " ": index+1, ArrowLeft: index-1, PageUp: index-1, Home: 0, End: slides.length-1 };
+  if (e.key in dest) { e.preventDefault(); go(dest[e.key]); }
+});
+function resize() {
+  const scale = Math.min(window.innerWidth/1600, (window.innerHeight-52)/900);
+  document.documentElement.style.setProperty("--scale", scale);
+}
+document.body.classList.add("showing"); document.querySelector("nav").hidden = false;
+display(); resize(); window.addEventListener("resize", resize);
+</script></body></html>

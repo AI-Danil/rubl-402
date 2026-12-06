@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Рубль-402 · Данил Минкин</title><style><!-- STYLE --></style></head>
+<body><main aria-label="Презентация"><!-- SLIDES --></main>
+<nav hidden aria-label="Управление показом"><button type="button" id="prev" aria-label="Предыдущий слайд">←</button><output aria-live="polite"></output><button type="button" id="next" aria-label="Следующий слайд">→</button></nav>
+<script>
+const slides = [...document.querySelectorAll("section")], prev = document.querySelector("#prev"), next = document.querySelector("#next");
+let index = 0;
+function display() {
+  const chosen = slides.findIndex(slide => "#" + slide.id === location.hash);
+  index = Math.max(0, chosen);
+  slides.forEach((slide, n) => { slide.hidden = n !== index; });
+  document.querySelector("output").textContent = (index + 1) + " / " + slides.length;
+  prev.disabled = index === 0; next.disabled = index === slides.length - 1;
+}
+function go(n) { location.hash = slides[Math.min(slides.length - 1, Math.max(0, n))].id; }
+prev.onclick = () => go(index - 1); next.onclick = () => go(index + 1);
+window.addEventListener("hashchange", display);
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || (e.key === " " && e.target.matches("button,a"))) return;
+  const dest = { ArrowRight: index+1, PageDown: index+1, " ": index+1, ArrowLeft: index-1, PageUp: index-1, Home: 0, End: slides.length-1 };
+  if (e.key in dest) { e.preventDefault(); go(dest[e.key]); }
+});
+function resize() {
+  const scale = Math.min(window.innerWidth/1600, (window.innerHeight-52)/900);
+  document.documentElement.style.setProperty("--scale", scale);
+}
+document.body.classList.add("showing"); document.querySelector("nav").hidden = false;
+display(); resize(); window.addEventListener("resize", resize);
+</script></body></html>

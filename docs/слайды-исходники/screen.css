@@ -1,0 +1,35 @@
+*{box-sizing:border-box}
+body,h1,h2,h3,p,ul{margin:0}
+body{background:#12171c;font-family:Arial,"Helvetica Neue",sans-serif}
+section{width:1600px;min-height:900px;padding:74px 90px;gap:40px;position:relative}
+h1{font-size:132px}h2{font-size:66px;line-height:1.06}h3{font-size:38px}
+p{font-size:30px}
+.card,.col,.metric,.step{min-width:0}
+.card{padding:30px}
+.metric .value{font-size:76px}
+.group,.row,.col{gap:24px}
+.flow{gap:12px}
+.box{width:auto;flex:1}
+.flow x-shape{width:28px!important;height:3px!important;flex-shrink:0;position:relative}
+.flow x-shape::after{content:"";position:absolute;right:0;top:-5px;width:10px;height:10px;border:solid #12171c;border-width:3px 3px 0 0;transform:rotate(45deg)}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:20px;border-bottom:2px solid #d4cec2}
+.tools{font-size:24px}.tools td,.tools th{padding:10px 12px}.tools td:first-child{font-family:monospace}
+a{color:inherit;text-underline-offset:0.14em}
+ul{padding-left:1.05em}
+.metrics-note{font-size:26px}
+.showing{overflow:hidden}
+.showing main{height:calc(100dvh - 52px);display:grid;place-items:center}
+.showing section{position:absolute;top:calc(50% - 26px);left:50%;height:900px;transform:translate(-50%,-50%) scale(var(--scale));transform-origin:center}
+.showing section[hidden],nav[hidden]{display:none}
+nav{position:fixed;bottom:0;height:52px;left:0;right:0;display:flex;align-items:center;justify-content:center;color:#f5f3ee;gap:10px}
+nav button{background:transparent;border:1px solid #67707a;border-radius:5px;color:inherit;font:20px Arial;padding:3px 14px;cursor:pointer}nav button:disabled{opacity:.35;cursor:auto}nav button:focus-visible,a:focus-visible{outline:3px solid #f7936b;outline-offset:3px}output{font:15px ui-monospace,monospace}
+@media(max-width:720px) and (orientation:portrait){.showing{overflow:auto}.showing main{display:block;height:auto}.showing section{position:static;transform:none;width:100%;height:auto;min-height:calc(100dvh - 52px);padding:28px 20px;margin-bottom:52px;gap:24px}.row,.steps{flex-direction:column}.col,.group,.card,.step{gap:12px}.step,.card{padding:16px}.eyebrow,.card .tag,.muted,.metrics-note{font-size:14px}.box{padding:10px 4px}.flow{gap:4px}.box .name,.chip .name,.tools,.tools td,.tools th{font-size:13px}.tools td,.tools th{padding:8px 2px}h1{font-size:58px;letter-spacing:-2px}h2{font-size:33px}h3,.lead,.statement,.metric .value,.step .n{font-size:25px}.card .text,.step .text,p,.metric .label,.bullets{font-size:18px}.metric{gap:4px}table{font-size:15px!important}td,th{padding:6px}.flow x-shape{width:14px!important}.chips{gap:6px}.chip{padding:8px}nav{background:#12171c}}
+@media(prefers-reduced-motion:reduce){.rise{animation:none}}
+@page{size:1600px 900px;margin:0}
+@media print{html,body,.showing{width:1600px;overflow:visible}body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.showing main{display:block;height:auto}.showing section,.showing section[hidden],section{display:flex!important;position:relative;left:auto;top:auto;transform:none;width:1600px;height:900px;min-height:900px;margin:0;break-inside:avoid-page;break-after:page}.showing section:last-child{break-after:auto}nav{display:none!important}.rise{animation:none!important}}
+@media(min-width:721px), print {
+  #model{gap:24px}
+  #model .card{padding:22px 26px;gap:12px}
+  #model .card .text{font-size:27px;line-height:1.25}
+  #model .muted{font-size:25px}
+}
