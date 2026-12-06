@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Панель владельца · Рубль-402</title>
+<style>
+@font-face{font-family:Medeo;src:url("/static/fonts/MedeoSansVariable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:MedeoMono;src:url("/static/fonts/MedeoMonoVariable.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{color-scheme:light dark;--paper:#f6f5f0;--card:#fffefa;--ink:#191c20;--muted:#53595f;--line:#d7d7ce;--accent:#ad3e13;--positive:#175a3c;--warn:#994019}
+@media(prefers-color-scheme:dark){:root{--paper:#181a1c;--card:#212426;--ink:#f5f4ef;--muted:#b4b8b8;--line:#414647;--accent:#ff9b73;--positive:#8bddad;--warn:#ffb28b}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.45 Medeo,system-ui,sans-serif}main{max-width:78rem;margin:auto;padding:1.5rem clamp(1rem,4vw,3rem) 4rem}
+header,.title,.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:1rem;flex-wrap:wrap}
+header{padding:.5rem 0 1rem;border-bottom:1px solid var(--line);align-items:center}.brand{font-weight:750;letter-spacing:-.035em;font-size:1.3rem}.mark{color:var(--accent)}.state{font: .84rem/1.4 MedeoMono,monospace;color:var(--muted)}.state[data-state="error"]{color:var(--warn)}
+h1,h2,p{margin:0}h1{font-size:clamp(2.1rem,4.6vw,4rem);line-height:1.05;letter-spacing:-.045em}h2{font-size:1.18rem;letter-spacing:-.02em}.title{padding:2.25rem 0 1.5rem}
+.metric{background:var(--card);border-left:4px solid var(--accent);padding:1.05rem 1.45rem}.metric p,.empty,.section-head span{color:var(--muted)}.metric strong{display:block;font:650 clamp(2rem,4.5vw,3.5rem)/1.2 MedeoMono,monospace;letter-spacing:-.06em;font-variant-numeric:tabular-nums}
+.layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:1.5rem;align-items:start;margin-top:1.5rem}.stack{display:grid;gap:1.5rem;min-width:0}section.log{background:var(--card);border:1px solid var(--line);padding:1.1rem 1.25rem;min-width:0}.section-head{border-bottom:1px solid var(--line);padding-bottom:.7rem}.section-head span{font-size:.8rem}
+table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;vertical-align:top;padding:.52rem .2rem;overflow-wrap:anywhere}th{font-size:.76rem;font-weight:500;color:var(--muted)}td{border-top:1px solid var(--line)}th:first-child,td:first-child{padding-left:0}
+.mono,time{font-family:MedeoMono,monospace;font-variant-numeric:tabular-nums}.ok{color:var(--positive)}.debt,.error{color:var(--warn);font-weight:650}.empty{margin:.8rem 0;font-size:.9rem}.details{display:block;color:var(--muted);font-size:.78rem;overflow-wrap:anywhere}
+.events{list-style:none;margin:0;padding:0}.events li{padding:.65rem 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.events li:last-child{border:0}.events p{font-size:.9rem}.events time{color:var(--muted);font-size:.75rem;margin-right:.7em}
+@media(max-width:760px){.layout{grid-template-columns:minmax(0,1fr);gap:1rem}.stack{gap:1rem}.title{padding:1.5rem 0 1rem}section.log{padding:.9rem}.metric{padding:.9rem 1rem}main{padding-top:.75rem}th,td{padding:.45rem .14rem}.tools{table-layout:fixed}.tools th:nth-child(1){width:22%}.tools th:nth-child(2){width:46%}.tools th:nth-child(3){width:32%}}
+@media(max-width:760px){.tools td:first-child{font-size:.71rem;white-space:nowrap}.tools th:nth-child(1){width:24%}.tools th:nth-child(3){width:30%}.section-head{gap:.4rem .8rem}}
+</style>
+<script src="/static/panel.js" defer></script>
+</head><body><main>
+<header><span class="brand">Рубль<span class="mark">-402</span></span><output class="state" id="state" role="status">Загрузка…</output></header>
+<div class="title"><h1>Панель владельца</h1></div>
+<div class="metric"><p>Выручка сегодня · UTC</p><strong id="revenue">—</strong></div>
+<div class="layout">
+<section class="log"><div class="section-head"><h2>Вызовы MCP ЮKassa</h2><span>Последние 50</span></div>
+<table class="tools"><thead><tr><th>Время</th><th>Инструмент</th><th>Результат</th></tr></thead><tbody id="calls"></tbody></table><p class="empty" id="no-calls" hidden>Вызовов пока нет.</p></section>
+<div class="stack">
+<section class="log"><div class="section-head"><h2>Счета покупателей</h2></div><table><thead><tr><th>Счёт</th><th>Баланс</th><th>Долг</th></tr></thead><tbody id="accounts"></tbody></table><p class="empty" id="no-accounts" hidden>Пока нет счетов.</p></section>
+<section class="log"><div class="section-head"><h2>События</h2><span>Последние 50</span></div><ul id="events" class="events"></ul><p class="empty" id="no-events" hidden>Событий пока нет.</p></section>
+</div></div></main></body></html>

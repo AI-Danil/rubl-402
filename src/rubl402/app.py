@@ -4,6 +4,9 @@ build_app в сеть не ходит: внешние службы подмен�
 """
 
 import asyncio
+import base64
+import binascii
+import hmac
 import html
 import logging
 import re
@@ -18,7 +21,7 @@ from mcp.server import Server, ServerRequestContext
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -36,6 +39,7 @@ from rubl402.notify import (
     quiet_http_logs,
 )
 from rubl402.prices import load_prices
+from rubl402.textsafe import strip_links
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
 from rubl402.yookassa import McpYooKassa
 
@@ -60,6 +64,131 @@ _HEADERS = {
         "frame-ancestors 'none'; form-action 'self'"
     ),
 }
+
+_PANEL_REDACT = re.compile(
+    r"(?:in-)?[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}|"
+    r"\b[a-f\d]{64}\b|r402_[\w-]+|Bearer\s+\S+",
+    re.IGNORECASE,
+)
+_PANEL_ARG_FIELDS = frozenset(
+    {
+        "id",
+        "limit",
+        "amount",
+        "cart",
+        "expires_at",
+        "description",
+        "status",
+        "created_at_gte",
+        "created_at_lte",
+        "next_cursor",
+        "payment_method",
+    }
+)
+
+
+def _panel_routes(settings, ledger, wall, clock):
+    failures = RateLimiter(10, 60, clock)
+    expected = settings.panel_password.encode()
+    secrets = [
+        v
+        for v in (
+            settings.yookassa_mcp_token,
+            settings.llm_api_key,
+            settings.telegram_token,
+            settings.panel_password,
+            settings.upstream_token,
+            *settings.llm_extra_headers.values(),
+        )
+        if v
+    ]
+
+    def safe_text(value):
+        for secret in secrets:
+            value = value.replace(secret, "…")
+        return strip_links(_PANEL_REDACT.sub("…", value))[:500]
+
+    def access(request):
+        if not expected:
+            return Response(status_code=404, headers=_HEADERS)
+        header = request.headers.get("authorization")
+        if header is not None:
+            ip = address_key(_client_host(request))
+            if failures.full(ip):
+                return Response(
+                    status_code=429, headers={**_HEADERS, "Retry-After": "60"}
+                )
+            scheme, _, encoded = header.partition(" ")
+            if scheme.lower() == "basic":
+                try:
+                    _, colon, password = base64.b64decode(
+                        encoded, validate=True
+                    ).partition(b":")
+                except (ValueError, binascii.Error):
+                    colon, password = b"", b""
+                if colon and hmac.compare_digest(password, expected):
+                    return None
+            failures.allow(ip)
+        return Response(
+            status_code=401,
+            headers={
+                **_HEADERS,
+                "WWW-Authenticate": 'Basic realm="rubl402", charset="UTF-8"',
+            },
+        )
+
+    async def page(request):
+        return access(request) or FileResponse(WEB_DIR / "panel.html", headers=_HEADERS)
+
+    async def script(request):
+        return FileResponse(
+            WEB_DIR / "panel.js", media_type="text/javascript", headers=_HEADERS
+        )
+
+    async def data(request):
+        denied = access(request)
+        if denied is not None:
+            return denied
+        midnight = (
+            wall().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        )
+        events = [
+            {
+                **row,
+                "kind": safe_text(row["kind"]),
+                "text": safe_text(row["text"]),
+                "created_at": row["created_at"].isoformat(),
+            }
+            for row in ledger.events(50)
+        ]
+        calls = []
+        for row in ledger.mcp_calls(50):
+            # В args бывают идентификаторы, корзина и ключ курсора. Показываем
+            # только безопасные имена полей, без значений и свободного текста.
+            calls.append(
+                {
+                    "actor": safe_text(row["actor"]),
+                    "tool": safe_text(row["tool"]),
+                    "args": sorted(_PANEL_ARG_FIELDS.intersection(row["args"])),
+                    "ok": row["ok"],
+                    "created_at": row["created_at"].isoformat(),
+                }
+            )
+        return JSONResponse(
+            {
+                "revenue_today": ledger.revenue(midnight),
+                "accounts": ledger.accounts(),
+                "events": events,
+                "mcp_calls": calls,
+            },
+            headers=_HEADERS,
+        )
+
+    return [
+        Route("/panel", page),
+        Route("/panel/data.json", data),
+        Route("/static/panel.js", script),
+    ]
 
 
 def _public_base(settings: Settings) -> str:
@@ -385,7 +514,8 @@ def build_app(
         custom_starlette_routes=[
             Route("/", index),
             Route("/keys", create_key, methods=["POST"]),
-            Mount("/static", app=StaticFiles(directory=WEB_DIR)),
+            *_panel_routes(settings, ledger, wall, clock),
+            Mount("/static/fonts", app=StaticFiles(directory=WEB_DIR / "fonts")),
         ],
     )
     app.add_middleware(_BearerGuard, ledger=ledger)
