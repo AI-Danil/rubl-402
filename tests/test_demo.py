@@ -87,6 +87,27 @@ async def test_page_is_self_contained():
     assert "https://" not in (WEB_DIR / "demo.html").read_text(encoding="utf-8")
 
 
+async def test_first_screen_says_what_it_is_and_leads_with_one_scenario():
+    async with stand() as (_, client):
+        text = (await client.get("/demo")).text
+    assert "Ваш MCP-сервер или API начинает брать деньги с ИИ-агентов" in text
+    assert "Показать, как агент платит" in text and "Ещё сценарии" in text
+    assert "Демо-стенд</h1>" not in text
+    # главная кнопка одна, остальные сценарии лежат ниже списка «Ещё сценарии»
+    head, _, rest = text.partition("Ещё сценарии")
+    assert head.count('data-scenario="paid_call"') == 1
+    for name in ("cheat", "audit", "second_server"):
+        assert (
+            f'data-scenario="{name}"' in rest and f'data-scenario="{name}"' not in head
+        )
+    for promise in (
+        "Цену задаёт прайс продавца",
+        "Платит человек по ссылке",
+        "Ревизор сверяет",
+    ):
+        assert promise in head
+
+
 async def test_paid_call_scenario_from_refusal_to_result():
     async with stand() as (_, client):
         first = await run(client, "paid_call")
