@@ -244,8 +244,13 @@ async def probe_catalog(
     resolver: Resolver = system_resolver,
     examples: Examples | None = None,
     inner_backend: AsyncNetworkBackend | None = None,
+    token: str | None = None,
 ) -> tuple[Target, list[ToolDef]]:
-    """tools/list чужого сервера без токена, без перенаправлений, за ≤ 8 секунд."""
+    """tools/list чужого сервера без перенаправлений, за ≤ 8 секунд.
+
+    Токен нужен только кабинету сервиса: он уходит на адрес, прошедший ту же
+    проверку, что и без токена. Форма демо токена не передаёт.
+    """
     state = _State()
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_S):
@@ -261,7 +266,7 @@ async def probe_catalog(
             )
             try:
                 upstream = McpUpstream(
-                    target.url, None, timeout=TOTAL_TIMEOUT_S, transport=transport
+                    target.url, token, timeout=TOTAL_TIMEOUT_S, transport=transport
                 )
                 return target, await upstream.list_tools()
             finally:
