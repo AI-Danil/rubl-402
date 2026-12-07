@@ -25,6 +25,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from rubl402 import prodamus
 from rubl402.auditor import Auditor
 from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
 from rubl402.cashier import Cashier
@@ -39,6 +40,7 @@ from rubl402.notify import (
     quiet_http_logs,
 )
 from rubl402.prices import load_prices
+from rubl402.saas.transport import checked_transport
 from rubl402.textsafe import strip_links
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
 from rubl402.yookassa import McpYooKassa
@@ -97,6 +99,7 @@ def panel_safe_text(settings):
             settings.telegram_token,
             settings.panel_password,
             settings.upstream_token,
+            settings.prodamus_secret_key,
             *settings.llm_extra_headers.values(),
         )
         if v
@@ -367,6 +370,8 @@ def build_app(
     probe_yookassa: bool = False,
     bind_host: str = "127.0.0.1",
     bind_port: int = 8000,
+    notify_url: str | None = None,
+    prodamus_transport=None,
 ) -> Starlette:
     quiet_http_logs()
     clock = monotonic or time.monotonic
@@ -383,7 +388,20 @@ def build_app(
                 timeout=UPSTREAM_TIMEOUT_S,
             )
         audit_yk = yookassa
-        if yookassa is None:
+        owned_transport = None
+        extra_routes: list = []
+        if settings.payment_provider == "prodamus":
+            built, owned_transport = _prodamus_client(
+                settings,
+                _public_base(settings, bind_host, bind_port),
+                notify_url,
+                prodamus_transport,
+            )
+            yookassa = audit_yk = yookassa or built
+            extra_routes.append(
+                prodamus.notify_route(settings.prodamus_secret_key, ledger, clock)
+            )
+        elif yookassa is None:
             yookassa = McpYooKassa(
                 settings.yookassa_mcp_url,
                 settings.yookassa_mcp_token,
@@ -530,6 +548,7 @@ def build_app(
             Route("/", index),
             Route("/keys", create_key, methods=["POST"]),
             *_panel_routes(settings, ledger, wall, clock),
+            *extra_routes,
             Mount("/static/fonts", app=StaticFiles(directory=WEB_DIR / "fonts")),
         ],
     )
@@ -562,6 +581,8 @@ def build_app(
                 # сначала дождаться начатого, потом закрывать базу
                 await cashier.drain()
                 await gateway.drain()
+                if owned_transport is not None:
+                    await owned_transport.close_for_real()
                 if owned_llm is not None:
                     await owned_llm.aclose()
                 if owned_bot is not None:
@@ -575,6 +596,36 @@ def build_app(
     app.state.auditor = auditor
     app.state.notifier = notifier
     return app
+
+
+def _prodamus_client(settings, base, notify_url, transport):
+    """Клиент страницы Продамуса и транспорт, который закроет шлюз."""
+    form_url = prodamus.check_form_url(settings.prodamus_form_url)
+    prodamus.check_secret(settings.prodamus_secret_key)
+    if settings.topup_mode != "payment" or settings.invoices_enabled:
+        raise ValueError("Продамус работает только в режиме payment, без счетов")
+    if notify_url is None:
+        if not settings.public_host:
+            raise ValueError(
+                "PAYMENT_PROVIDER=prodamus требует PUBLIC_HOST: Продамусу нужен "
+                "адрес, на который слать уведомления об оплате"
+            )
+        notify_url = f"{base}{prodamus.NOTIFY_PATH}"
+    owned = None
+    if transport is None:
+        transport = owned = checked_transport(form_url)
+    name = "Пополнение баланса"
+    if settings.seller_name:
+        name = f"{name}, {settings.seller_name}"
+    client = prodamus.ProdamusPayments(
+        form_url,
+        settings.prodamus_secret_key,
+        notify_url,
+        transport=transport,
+        product_name=name,
+        demo_mode=settings.prodamus_demo_mode,
+    )
+    return client, owned
 
 
 async def _outbox_loop(ledger, notifier):

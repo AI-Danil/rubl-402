@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 MAX_TEXT = 2000
 RETENTION = timedelta(days=30)
+NOTIFICATION_RETENTION = timedelta(days=90)  # сырые уведомления дольше событий
 _TAG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 _SCHEMA = """
@@ -138,6 +139,19 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL, text TEXT NOT NULL, account_id INTEGER, created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_by_kind ON events(kind, id);
+CREATE TABLE IF NOT EXISTS provider_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    source TEXT NOT NULL,
+    sign TEXT NOT NULL,
+    body BLOB NOT NULL,
+    received_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS provider_notifications_no_update BEFORE UPDATE ON provider_notifications
+BEGIN SELECT RAISE(ABORT, 'notifications are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS provider_notifications_no_early_delete BEFORE DELETE ON provider_notifications
+WHEN substr(replace(OLD.received_at, 'T', ' '), 1, 19) > datetime('now', '-90 days')
+BEGIN SELECT RAISE(ABORT, 'notifications are append-only'); END;
 CREATE TABLE IF NOT EXISTS mcp_calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     actor TEXT NOT NULL, tool TEXT NOT NULL, args TEXT NOT NULL,
@@ -268,6 +282,10 @@ class Ledger:
         with self._tx() as db:
             db.execute("DELETE FROM events WHERE created_at < ?", (border,))
             db.execute("DELETE FROM mcp_calls WHERE created_at < ?", (border,))
+            db.execute(
+                "DELETE FROM provider_notifications WHERE received_at < ?",
+                (_ts(_now() - NOTIFICATION_RETENTION),),
+            )
 
     @staticmethod
     def _event(
@@ -1117,6 +1135,26 @@ class Ledger:
             "SELECT MAX(created_at) AS m FROM events WHERE kind = ?", (kind,)
         )
         return _dt(rows[0]["m"])
+
+    def save_notification(
+        self, provider: str, source: str, sign: str, body: bytes
+    ) -> int:
+        """Сырое тело уведомления: пишется до разбора и больше не меняется."""
+        with self._tx() as db:
+            cur = db.execute(
+                "INSERT INTO provider_notifications(provider, source, sign, body, received_at) "
+                "VALUES (?,?,?,?,?)",
+                (provider, source[:64], sign[:200], bytes(body), _ts(_now())),
+            )
+            return cur.lastrowid
+
+    def notifications(self, provider: str, limit: int = 50) -> list[dict]:
+        rows = self._q(
+            "SELECT id, source, sign, body, received_at FROM provider_notifications "
+            "WHERE provider = ? ORDER BY id DESC LIMIT ?",
+            (provider, limit),
+        )
+        return [dict(r) for r in rows]
 
     def log_mcp_call(
         self, actor: str, tool: str, args: dict, ok: bool, summary: str

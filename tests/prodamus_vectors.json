@@ -1,0 +1,137 @@
+{
+    "key": "test-key-aaaa",
+    "cases": {
+        "notification": {
+            "data": {
+                "date": "2026-12-07T12:31:01+03:00",
+                "order_id": "300155",
+                "order_num": "r402-AbC_123",
+                "domain": "shop.payform.ru",
+                "sum": "15.50",
+                "customer_extra": "тест",
+                "payment_type": "Пластиковая карта Visa, MasterCard, МИР",
+                "attempt": "1",
+                "sys": "",
+                "products": [
+                    {
+                        "name": "Доступ в клуб \"Девелопер клаб\"",
+                        "price": "15.50",
+                        "quantity": "1",
+                        "sum": "15.50"
+                    }
+                ],
+                "payment_status": "success",
+                "payment_status_description": "Успешная оплата"
+            },
+            "json": "{\"attempt\":\"1\",\"customer_extra\":\"тест\",\"date\":\"2026-12-07T12:31:01+03:00\",\"domain\":\"shop.payform.ru\",\"order_id\":\"300155\",\"order_num\":\"r402-AbC_123\",\"payment_status\":\"success\",\"payment_status_description\":\"Успешная оплата\",\"payment_type\":\"Пластиковая карта Visa, MasterCard, МИР\",\"products\":[{\"name\":\"Доступ в клуб \\\"Девелопер клаб\\\"\",\"price\":\"15.50\",\"quantity\":\"1\",\"sum\":\"15.50\"}],\"sum\":\"15.50\",\"sys\":\"\"}",
+            "sign": "1986c91f84a5562fdb5d93b8c7f7872c71587c8b2a8dd90d39dee3c773997f25"
+        },
+        "slashes_unicode": {
+            "data": {
+                "b": "https://shop.payform.ru/a/b?x=1&y=\\2",
+                "a": "строка\nс переводом\tи табом",
+                "c": "emoji 😀 и ёж",
+                "d": "line\u2028sep",
+                "e": "<>&'\""
+            },
+            "json": "{\"a\":\"строка\\nс переводом\\tи табом\",\"b\":\"https:\\/\\/shop.payform.ru\\/a\\/b?x=1&y=\\\\2\",\"c\":\"emoji 😀 и ёж\",\"d\":\"line\\u2028sep\",\"e\":\"<>&'\\\"\"}",
+            "sign": "68c3b52f5c4afb372eccada5866e9fd5799568e5d44bdacf77833baaf5919719"
+        },
+        "numeric_keys": {
+            "data": {
+                "products": [
+                    {
+                        "name": "n0",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n1",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n2",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n3",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n4",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n5",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n6",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n7",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n8",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n9",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n10",
+                        "price": "1.00",
+                        "quantity": "1"
+                    },
+                    {
+                        "name": "n11",
+                        "price": "1.00",
+                        "quantity": "1"
+                    }
+                ],
+                "z": "1",
+                "A": "2",
+                "a": "3",
+                "10": "x",
+                "9": "y"
+            },
+            "json": "{\"9\":\"y\",\"10\":\"x\",\"A\":\"2\",\"a\":\"3\",\"products\":[{\"name\":\"n0\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n1\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n2\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n3\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n4\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n5\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n6\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n7\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n8\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n9\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n10\",\"price\":\"1.00\",\"quantity\":\"1\"},{\"name\":\"n11\",\"price\":\"1.00\",\"quantity\":\"1\"}],\"z\":\"1\"}",
+            "sign": "30c8b410f7c7069eee3ba6daf59097ef69264511b169d11876bcb3faaf12d946"
+        },
+        "empty": {
+            "data": {
+                "order_id": "",
+                "customer_extra": "",
+                "products": []
+            },
+            "json": "{\"customer_extra\":\"\",\"order_id\":\"\",\"products\":[]}",
+            "sign": "643ff21adaa234b07c9b65c14f82cd4e72cc542c1ffe550eada0816b749f4202"
+        },
+        "sparse_keys": {
+            "data": {
+                "products": {
+                    "1": {
+                        "name": "b"
+                    },
+                    "3": {
+                        "name": "d"
+                    }
+                }
+            },
+            "json": "{\"products\":{\"1\":{\"name\":\"b\"},\"3\":{\"name\":\"d\"}}}",
+            "sign": "dbaf44448ad598437e82d91edf26c4dad400c8e6ec39a3ffbff863f32bcdbf69"
+        }
+    }
+}

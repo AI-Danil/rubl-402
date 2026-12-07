@@ -31,9 +31,15 @@ class Settings:
     calls_per_minute_per_address: int = 120
     max_concurrent_free_per_address: int = 4
     public_host: str = ""
+    # yookassa (по умолчанию) или prodamus; Продамус работает только с PUBLIC_HOST
+    payment_provider: str = "yookassa"
+    prodamus_form_url: str = ""
+    prodamus_secret_key: str = field(default="", repr=False)
+    prodamus_demo_mode: bool = False
     audit_interval_seconds: float = 300.0
 
 
+PROVIDERS = ("yookassa", "prodamus")
 TOPUP_ENV = "RUBL402_TOPUP_MODE"  # единственная переменная с префиксом
 _HOST_RE = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?")
 
@@ -114,8 +120,12 @@ def load_settings() -> Settings:
             if raw not in ("payment", "invoice"):
                 raise ValueError(f"{name}: ожидается payment или invoice")
             values[f.name] = raw
-        elif f.name == "invoices_enabled":
+        elif f.name in ("invoices_enabled", "prodamus_demo_mode"):
             values[f.name] = _parse_bool(name, raw)
+        elif f.name == "payment_provider":
+            if raw not in PROVIDERS:
+                raise ValueError(f"{name}: ожидается yookassa или prodamus")
+            values[f.name] = raw
         elif f.name == "public_host":
             values[f.name] = _parse_host(name, raw)
         else:
