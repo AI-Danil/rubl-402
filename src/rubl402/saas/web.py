@@ -43,6 +43,7 @@ from rubl402.demo.probe import (
 from rubl402.money import to_kopecks
 from rubl402.onboard import select_tools
 from rubl402.prices import PriceList, default_prices, load_prices, save_prices
+from rubl402.prodamus import NOTIFY_PATH, check_form_url, check_secret
 from rubl402.saas import pages
 from rubl402.saas.crypto import (
     MAX_PASSWORD,
@@ -126,7 +127,9 @@ class SaasApp:
         wall: Callable[[], datetime] | None = None,
         signup_limit: int = 5,
         login_limit: int = 10,
+        prodamus_transport=None,
     ) -> None:
+        self._prodamus_transport = prodamus_transport
         self._box = TokenBox(secret)  # короткий секрет отклоняется здесь
         self._dir = Path(data_dir)
         self._public_host = public_host
@@ -186,6 +189,7 @@ class SaasApp:
             inner_backend=self._inner,
             max_active=self._max_active,
             wall=self._wall,
+            prodamus_transport=self._prodamus_transport,
         )
         try:
             yield
@@ -225,8 +229,9 @@ class SaasApp:
         slug = parts[2] if len(parts) > 2 else ""
         rest = "/" + parts[3] if len(parts) > 3 else ""
         gateway = self.db.gateway_by_slug(slug) if _SLUG.fullmatch(slug) else None
-        # наружу только протокол MCP: форма ключа и панель отдельного шлюза закрыты
-        if gateway is None or rest != "/mcp":
+        # наружу только протокол MCP и уведомления Продамуса (по подписи):
+        # форма ключа и панель отдельного шлюза закрыты
+        if gateway is None or rest not in ("/mcp", NOTIFY_PATH):
             await self._plain(404, "не найдено")(scope, receive, send)
             return
         started = False
@@ -238,7 +243,7 @@ class SaasApp:
 
         try:
             async with self.registry.acquire(gateway.seller_id) as entry:
-                inner = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+                inner = {**scope, "path": rest, "raw_path": rest.encode()}
                 await entry.app(inner, receive, watch)
         except NotConfigured:
             await self._plain(503, "шлюз продавца ещё не настроен")(
@@ -457,6 +462,7 @@ class SaasApp:
             "notice": notice,
             "ready": False,
             "test_mode": gw.mode == "test",
+            "prodamus_notify_url": self.registry.notify_url(gw.slug),
         }
         configured = bool(gw.upstream_url) and prices_path.is_file()
         if not configured:
@@ -472,7 +478,9 @@ class SaasApp:
                     revoked = ledger.account_revoked(account["id"])
                     keys.append({**account, "revoked": revoked})
                     row = ledger.pending_payment(account["id"])
-                    if row is not None and row.kind == "invoice":
+                    if row is not None and (
+                        row.kind == "invoice" or gw.mode == "prodamus"
+                    ):
                         pending.append(row)
                 # Оплаченный в заглушке счёт зачисляется при следующем вызове
                 # покупателя; до него кнопка оплаты вела бы в отказ.
@@ -638,6 +646,20 @@ class SaasApp:
         gw = self.db.gateway(session.seller_id)
         if mode not in MODES:
             return await self._render(session, 400, error="mode")
+        pform: str | None = None
+        psecret = form.get("psecret", "")
+        if mode == "prodamus":
+            try:
+                pform = check_form_url(form.get("pform", "") or gw.prodamus_form_url)
+            except ValueError:
+                return await self._render(session, 400, error="prodamus_url")
+            if psecret:
+                try:
+                    check_secret(psecret)
+                except ValueError:
+                    return await self._render(session, 400, error="prodamus_key")
+            elif not gw.prodamus_secret_enc:
+                return await self._render(session, 400, error="need_secret")
         if typed and not (
             8 <= len(typed) <= 512
             and typed.isprintable()
@@ -646,7 +668,14 @@ class SaasApp:
             return await self._render(session, 400, error="token")
         if mode == "yookassa" and not typed and not gw.yookassa_token_enc:
             return await self._render(session, 400, error="need_token")
-        self.db.save_payment(session.seller_id, mode, typed or None, self._wall())
+        self.db.save_payment(
+            session.seller_id,
+            mode,
+            typed or None,
+            self._wall(),
+            prodamus_form_url=pform,
+            prodamus_secret=psecret or None,
+        )
         await self.registry.invalidate(session.seller_id)
         return self._redirect("/cabinet?ok=payment")
 

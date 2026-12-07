@@ -19,11 +19,12 @@ from pathlib import Path
 
 from httpcore2 import AsyncNetworkBackend
 
-from rubl402.app import build_app
+from rubl402.app import _public_base, build_app
 from rubl402.config import Settings
 from rubl402.demo.probe import Examples, Resolver, system_resolver
 from rubl402.demo.yookassa_stub import FakeYooKassa
 from rubl402.gateway import UPSTREAM_TIMEOUT_S
+from rubl402.prodamus import NOTIFY_PATH
 from rubl402.saas.store import ControlDB
 from rubl402.saas.transport import checked_transport
 from rubl402.upstream import McpUpstream
@@ -45,6 +46,7 @@ class Entry:
     stop: asyncio.Event
     task: asyncio.Task
     seller_id: int
+    provider_transport: object | None = None
     inflight: int = 0
     last_used: float = 0.0
     idle: asyncio.Event = field(default_factory=asyncio.Event)
@@ -64,6 +66,9 @@ class Entry:
                 await self.task
         with contextlib.suppress(Exception):
             await self.transport.close_for_real()
+        if self.provider_transport is not None:
+            with contextlib.suppress(Exception):
+                await self.provider_transport.close_for_real()
 
 
 class GatewayRegistry:
@@ -81,7 +86,9 @@ class GatewayRegistry:
         max_active: int = MAX_ACTIVE,
         monotonic: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] | None = None,
+        prodamus_transport=None,
     ) -> None:
+        self._prodamus_transport = prodamus_transport  # подмена сети в тестах
         self._db = db
         self._dir = data_dir
         self._public_host = public_host
@@ -97,6 +104,13 @@ class GatewayRegistry:
         # тестовые счета ЮKassa живут, пока жив процесс: пересборка шлюза
         # (смена цен, вытеснение) их не теряет
         self._fakes: dict[int, FakeYooKassa] = {}
+
+    def notify_url(self, slug: str) -> str:
+        """Адрес, который продавец вписывает в настройки Продамуса."""
+        base = _public_base(
+            Settings(public_host=self._public_host), self._bind[0], self._bind[1]
+        )
+        return f"{base}/s/{slug}{NOTIFY_PATH}"
 
     def paths(self, seller_id: int) -> tuple[Path, Path]:
         folder = self._dir / "sellers" / str(seller_id)
@@ -168,8 +182,12 @@ class GatewayRegistry:
         if not gw.upstream_url or not prices_path.is_file():
             raise NotConfigured
         test = gw.mode == "test"
-        yk_token = "" if test else self._db.yookassa_token(gw)
-        if not test and not yk_token:
+        prodamus = gw.mode == "prodamus"
+        yk_token = "" if test or prodamus else self._db.yookassa_token(gw)
+        prodamus_key = self._db.prodamus_secret(gw) if prodamus else ""
+        if prodamus and not (prodamus_key and gw.prodamus_form_url):
+            raise NotConfigured
+        if not test and not prodamus and not yk_token:
             raise NotConfigured
         ledger_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         up_token = self._db.upstream_token(gw)
@@ -180,11 +198,22 @@ class GatewayRegistry:
             db_path=str(ledger_path),
             prices_path=str(prices_path),
             seller_name=gw.seller_name,
-            # и тестовый, и боевой режим пополняют счётом
-            topup_mode="invoice",
+            # и тестовый, и боевой режим пополняют счётом; Продамус — ссылкой на оплату
+            topup_mode="payment" if prodamus else "invoice",
             public_host=self._public_host,
             audit_interval_seconds=AUDIT_INTERVAL_S,
+            payment_provider="prodamus" if prodamus else "yookassa",
+            prodamus_form_url=gw.prodamus_form_url,
+            prodamus_secret_key=prodamus_key,
         )
+        provider_transport = None
+        if prodamus and self._prodamus_transport is None:
+            provider_transport = checked_transport(
+                gw.prodamus_form_url,
+                resolver=self._resolver,
+                examples=self._examples,
+                inner_backend=self._inner,
+            )
         transport = checked_transport(
             gw.upstream_url,
             resolver=self._resolver,
@@ -206,6 +235,8 @@ class GatewayRegistry:
                 ),
                 bind_host=self._bind[0],
                 bind_port=self._bind[1],
+                notify_url=self.notify_url(gw.slug),
+                prodamus_transport=self._prodamus_transport or provider_transport,
             )
             stop, ready = asyncio.Event(), asyncio.Event()
 
@@ -224,8 +255,12 @@ class GatewayRegistry:
                 raise RuntimeError("шлюз продавца не запустился")
         except BaseException:
             await transport.close_for_real()
+            if provider_transport is not None:
+                await provider_transport.close_for_real()
             raise
-        entry = Entry(app, settings, transport, stop, task, seller_id)
+        entry = Entry(
+            app, settings, transport, stop, task, seller_id, provider_transport
+        )
         entry.idle.set()
         entry.last_used = self._clock()
         return entry

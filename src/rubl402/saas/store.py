@@ -13,7 +13,26 @@ from rubl402.saas.crypto import TokenBox
 SESSION_TTL = timedelta(days=7)
 SLUG_LEN = 16
 _SLUG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
-MODES = ("test", "yookassa")
+MODES = ("test", "yookassa", "prodamus")
+
+_GATEWAY_COLUMNS = """
+        seller_id INTEGER PRIMARY KEY REFERENCES sellers(id),
+        slug TEXT NOT NULL UNIQUE,
+        upstream_url TEXT NOT NULL DEFAULT '',
+        upstream_token_enc TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'test' CHECK (mode IN ('test', 'yookassa', 'prodamus')),
+        yookassa_token_enc TEXT NOT NULL DEFAULT '',
+        yookassa_token_saved_at TEXT NOT NULL DEFAULT '',
+        seller_name TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        prodamus_form_url TEXT NOT NULL DEFAULT '',
+        prodamus_secret_enc TEXT NOT NULL DEFAULT '',
+        prodamus_saved_at TEXT NOT NULL DEFAULT ''
+    """
+_OLD_COLUMNS = (
+    "seller_id, slug, upstream_url, upstream_token_enc, mode, yookassa_token_enc, "
+    "yookassa_token_saved_at, seller_name, updated_at"
+)
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS sellers (
@@ -28,17 +47,7 @@ _SCHEMA = (
         csrf TEXT NOT NULL,
         expires_at TEXT NOT NULL
     )""",
-    """CREATE TABLE IF NOT EXISTS gateways (
-        seller_id INTEGER PRIMARY KEY REFERENCES sellers(id),
-        slug TEXT NOT NULL UNIQUE,
-        upstream_url TEXT NOT NULL DEFAULT '',
-        upstream_token_enc TEXT NOT NULL DEFAULT '',
-        mode TEXT NOT NULL DEFAULT 'test' CHECK (mode IN ('test', 'yookassa')),
-        yookassa_token_enc TEXT NOT NULL DEFAULT '',
-        yookassa_token_saved_at TEXT NOT NULL DEFAULT '',
-        seller_name TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
-    )""",
+    f"""CREATE TABLE IF NOT EXISTS gateways ({_GATEWAY_COLUMNS})""",
 )
 
 
@@ -54,6 +63,9 @@ class Gateway:
     # шифртексты не попадают в repr и логи
     upstream_token_enc: str = field(default="", repr=False)
     yookassa_token_enc: str = field(default="", repr=False)
+    prodamus_form_url: str = ""
+    prodamus_saved_at: str = ""
+    prodamus_secret_enc: str = field(default="", repr=False)
 
 
 @dataclass
@@ -82,11 +94,38 @@ class ControlDB:
         self._db.execute("PRAGMA foreign_keys=ON")
         for statement in _SCHEMA:
             self._db.execute(statement)
+        self._migrate()
         path.chmod(0o600)
 
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def _migrate(self) -> None:
+        """Таблица gateways старого вида пересобирается: в CHECK режима нет prodamus.
+
+        SQLite не меняет CHECK на месте. Данные переносятся как есть, новые
+        столбцы остаются пустыми.
+        """
+        with self._lock:
+            sql = self._db.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'gateways'"
+            ).fetchone()["sql"]
+            if "prodamus" in sql:
+                return
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("ALTER TABLE gateways RENAME TO gateways_old")
+                self._db.execute(f"CREATE TABLE gateways ({_GATEWAY_COLUMNS})")
+                self._db.execute(
+                    f"INSERT INTO gateways({_OLD_COLUMNS}) "
+                    f"SELECT {_OLD_COLUMNS} FROM gateways_old"
+                )
+                self._db.execute("DROP TABLE gateways_old")
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     # --- продавцы и сессии ---------------------------------------------------
 
@@ -187,6 +226,9 @@ class ControlDB:
             updated_at=data["updated_at"],
             upstream_token_enc=data["upstream_token_enc"],
             yookassa_token_enc=data["yookassa_token_enc"],
+            prodamus_form_url=data["prodamus_form_url"],
+            prodamus_saved_at=data["prodamus_saved_at"],
+            prodamus_secret_enc=data["prodamus_secret_enc"],
         )
 
     def upstream_token(self, gw: Gateway) -> str:
@@ -194,6 +236,9 @@ class ControlDB:
 
     def yookassa_token(self, gw: Gateway) -> str:
         return self._open(gw.yookassa_token_enc, gw.seller_id, "yookassa")
+
+    def prodamus_secret(self, gw: Gateway) -> str:
+        return self._open(gw.prodamus_secret_enc, gw.seller_id, "prodamus")
 
     def _open(self, sealed: str, seller_id: int, field_name: str) -> str:
         if not sealed:
@@ -228,11 +273,27 @@ class ControlDB:
         self._update(seller_id, sets, params)
 
     def save_payment(
-        self, seller_id: int, mode: str, yookassa_token: str | None, now: datetime
+        self,
+        seller_id: int,
+        mode: str,
+        yookassa_token: str | None,
+        now: datetime,
+        *,
+        prodamus_form_url: str | None = None,
+        prodamus_secret: str | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError("режим оплаты")
         sets, params = ["mode = ?", "updated_at = ?"], [mode, _ts(now)]
+        if prodamus_form_url is not None:
+            sets.append("prodamus_form_url = ?")
+            params.append(prodamus_form_url)
+        if prodamus_secret:
+            sets += ["prodamus_secret_enc = ?", "prodamus_saved_at = ?"]
+            params += [
+                self._box.seal(prodamus_secret, f"{seller_id}:prodamus"),
+                _ts(now),
+            ]
         if yookassa_token:
             sets += ["yookassa_token_enc = ?", "yookassa_token_saved_at = ?"]
             params += [

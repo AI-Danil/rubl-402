@@ -51,7 +51,13 @@ ERRORS = {
     ),
     "name": "Название продавца: до 60 знаков, без управляющих символов.",
     "token": "Токен: от 8 до 512 знаков без пробелов.",
-    "need_token": "Для режима ЮKassa укажите токен MCP ЮKassa.",
+    "need_token": "Для способа «ЮKassa» укажите токен MCP ЮKassa.",
+    "prodamus_url": (
+        "Адрес платёжной страницы Продамуса: https://название.payform.ru/ "
+        "без порта, пути и параметров."
+    ),
+    "prodamus_key": "Секретный ключ Продамуса: от 12 до 512 знаков без пробелов.",
+    "need_secret": "Для способа «Продамус» укажите секретный ключ платёжной страницы.",
     "mode": "Неизвестный способ оплаты.",
     "not_configured": "Сначала проверьте сервер и сохраните прайс.",
     "no_gateway": "Шлюз сейчас не запускается. Проверьте настройки сервера и оплаты.",
@@ -103,8 +109,9 @@ def index() -> str:
         "Рубль-402: платные MCP-серверы для ИИ-агентов",
         "<h1>Ваш MCP-сервер начинает брать рубли с ИИ-агентов: укажите адрес, "
         "получите прайс и адрес шлюза.</h1>"
-        '<p class="lead">Агент без баланса получает отказ и счёт ЮKassa, человек '
-        "платит по ссылке, дальше вызовы списываются с баланса.</p>"
+        '<p class="lead">Агент без баланса получает отказ и ссылку на оплату, человек '
+        "платит по ней, дальше вызовы списываются с баланса. Платёжного провайдера "
+        "вы выбираете сами: ЮKassa или Продамус.</p>"
         '<div class="actions"><a class="btn primary" href="/signup">Зарегистрироваться</a>'
         '<a class="btn" href="/login">Войти</a></div>',
     )
@@ -214,29 +221,55 @@ def cabinet(view: dict) -> str:
     server.append("</section>")
     body += server
     # 2. Оплата
-    test = gw.mode == "test"
+    mode = gw.mode
     saved_at = (
         f"токен сохранён {esc(gw.yookassa_token_saved_at[:10])}"
         if gw.yookassa_token_saved_at
         else "токен не сохранён"
     )
+    prodamus_saved = (
+        f"ключ сохранён {esc(gw.prodamus_saved_at[:10])}"
+        if gw.prodamus_saved_at
+        else "ключ не сохранён"
+    )
+    banner = {
+        "test": '<p class="test">ТЕСТОВЫЙ РЕЖИМ: платежи ненастоящие, деньги не списываются.</p>',
+        "yookassa": '<p class="note">Включён режим ЮKassa: пополнения идут настоящими счетами вашего магазина.</p>',
+        "prodamus": '<p class="note">Включён Продамус: покупатель платит на вашей платёжной странице.</p>',
+    }[mode]
+
+    def radio(value: str, text: str) -> str:
+        checked = " checked" if mode == value else ""
+        return (
+            f'<label class="radio"><input type="radio" name="mode" value="{value}"{checked}>'
+            f"<span>{text}</span></label>"
+        )
+
+    notify = (
+        '<p class="note">Адрес для уведомлений: вставьте его в настройках платёжной '
+        f'страницы Продамуса, в поле «URL адреса для уведомлений».</p><pre id="prodamus-notify-url">{esc(view["prodamus_notify_url"])}</pre>'
+        if mode == "prodamus"
+        else ""
+    )
     body.append(
         '<section class="block" id="payment"><h2>2. Оплата</h2>'
-        + (
-            '<p class="test">ТЕСТОВЫЙ РЕЖИМ: платежи ненастоящие, деньги не списываются.</p>'
-            if test
-            else '<p class="note">Включён режим ЮKassa: пополнения идут настоящими счетами вашего магазина.</p>'
-        )
+        + banner
         + '<form method="post" action="/cabinet/payment">'
         + _hidden(csrf)
-        + f'<label class="radio"><input type="radio" name="mode" value="test"{" checked" if test else ""}>'
-        "<span>Тестовый режим: встроенная заглушка ЮKassa, платежи ненастоящие.</span></label>"
-        f'<label class="radio"><input type="radio" name="mode" value="yookassa"{"" if test else " checked"}>'
-        "<span>ЮKassa: настоящие счета через MCP ЮKassa вашего магазина.</span></label>"
-        '<label for="ytoken">Токен MCP ЮKassa</label>'
+        + radio("test", "Тестовый режим: встроенная заглушка, платежи ненастоящие.")
+        + radio("yookassa", "ЮKassa: настоящие счета через MCP ЮKassa вашего магазина.")
+        + radio("prodamus", "Продамус: платёжная страница на payform.ru.")
+        + '<label for="ytoken">Токен MCP ЮKassa</label>'
         '<input id="ytoken" name="ytoken" type="password" maxlength="512" autocomplete="off">'
         f'<p class="note">{saved_at}. Сам токен не показывается и не возвращается. Пустое поле оставляет сохранённый токен.</p>'
-        '<div class="actions"><button class="primary" type="submit">Сохранить способ оплаты</button></div></form></section>'
+        '<label for="pform">Адрес платёжной страницы Продамуса</label>'
+        f'<input id="pform" name="pform" type="text" maxlength="200" spellcheck="false" placeholder="https://название.payform.ru/" value="{esc(gw.prodamus_form_url)}">'
+        '<label for="psecret">Секретный ключ платёжной страницы Продамуса</label>'
+        '<input id="psecret" name="psecret" type="password" maxlength="512" autocomplete="off">'
+        f'<p class="note">{prodamus_saved}. Сам ключ не показывается и не возвращается. Пустое поле оставляет сохранённый ключ.</p>'
+        '<div class="actions"><button class="primary" type="submit">Сохранить способ оплаты</button></div></form>'
+        + notify
+        + "</section>"
     )
     # 3. Адрес шлюза
     body.append(_gateway_block(view))
