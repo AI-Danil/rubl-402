@@ -380,6 +380,30 @@ async def test_foreign_origin_or_host_is_refused(tmp_path, headers):
         ).status_code == 403
 
 
+async def test_pages_let_the_browser_send_its_origin_with_forms(tmp_path):
+    # При no-referrer браузер шлёт с формой «Origin: null», и регистрация из
+    # настоящего браузера упиралась в 403. Разрешать null нельзя: его же шлёт
+    # чужая страница из изолированного фрейма.
+    async with running(tmp_path) as (app, site):
+        browser = site()
+        for path in ("/", "/signup", "/login"):
+            page = await browser.http.get(path)
+            assert page.headers["referrer-policy"] == "same-origin", path
+        refused = await browser.http.post(
+            "/signup",
+            data={"email": "a@example.com", "password": PASSWORD},
+            headers={"Origin": "null"},
+        )
+        assert refused.status_code == 403
+        accepted = await browser.http.post(
+            "/signup",
+            data={"email": "a@example.com", "password": PASSWORD},
+            headers={"Origin": "http://127.0.0.1:8000"},
+        )
+        assert accepted.status_code in (200, 303)
+        assert app.db._db.execute("SELECT count(*) FROM sellers").fetchone()[0] == 1
+
+
 async def test_oversized_and_wrong_type_bodies_are_refused(tmp_path):
     async with running(tmp_path) as (app, site):
         browser = site()
@@ -766,6 +790,11 @@ async def test_end_to_end_in_test_mode(tmp_path, seller_base):
             "/cabinet/pay", {"csrf": csrf_of(page), "payment": row}
         )
         assert again.status_code == 404  # второй раз тот же счёт не оплатить
+        # Деньги зачисляются при следующем вызове покупателя. До него кабинет
+        # не должен предлагать оплатить уже оплаченный счёт ещё раз.
+        waiting = await browser.cabinet()
+        assert "Оплатить (тест)" not in waiting
+        assert "оплачен, зачислится при следующем вызове покупателя" in waiting
 
         async with browser.buyer(slug, key) as session:
             result = await session.call_tool("company_check", {"inn": "7707083893"})

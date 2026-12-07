@@ -17,8 +17,8 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from rubl402.app import _HEADERS as _GATEWAY_HEADERS
 from rubl402.app import (
-    _HEADERS,
     WEB_DIR,
     _public_base,
     _setup_lines,
@@ -57,6 +57,10 @@ from rubl402.saas.store import MODES, ControlDB
 
 _log = logging.getLogger(__name__)
 
+# no-referrer заставляет браузер слать с формой «Origin: null», и проверка
+# адреса отклоняет собственные формы. same-origin оставляет настоящий Origin,
+# а адрес страницы наружу по-прежнему не уходит.
+_HEADERS = {**_GATEWAY_HEADERS, "Referrer-Policy": "same-origin"}
 COOKIE = "r402_session"
 MAX_BODY = 64 * 1024
 MAX_TOOLS = 100
@@ -470,6 +474,16 @@ class SaasApp:
                     row = ledger.pending_payment(account["id"])
                     if row is not None and row.kind == "invoice":
                         pending.append(row)
+                # Оплаченный в заглушке счёт зачисляется при следующем вызове
+                # покупателя; до него кнопка оплаты вела бы в отказ.
+                invoices = registry.fake(session.seller_id).invoices
+                settled = {
+                    p.row_id
+                    for p in pending
+                    if gw.mode == "test"
+                    and p.payment_id in invoices
+                    and invoices[p.payment_id].status != "pending"
+                }
                 base = f"{self.base}/s/{gw.slug}"
                 view.update(
                     ready=True,
@@ -482,6 +496,7 @@ class SaasApp:
                             "row_id": p.row_id,
                             "account_id": p.account_id,
                             "amount": p.amount,
+                            "paid": p.row_id in settled,
                         }
                         for p in pending
                     ],

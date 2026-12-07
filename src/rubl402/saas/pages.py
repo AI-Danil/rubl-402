@@ -324,6 +324,8 @@ def _summary_block(view: dict) -> str:
                 if view["test_mode"]
                 else ""
             )
+            if row.get("paid"):
+                button = "оплачен, зачислится при следующем вызове покупателя"
             out.append(
                 f"<tr><td>№ {esc(row['row_id'])}, покупатель № {esc(row['account_id'])}</td>"
                 f'<td data-kopecks="{esc(row["amount"])}">{esc(rub_text(row["amount"]))}</td><td>{button}</td></tr>'
