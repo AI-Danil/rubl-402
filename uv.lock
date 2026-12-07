@@ -715,6 +715,7 @@ name = "rubl402"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "httpx2" },
     { name = "mcp" },
     { name = "starlette" },
@@ -730,6 +731,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=51.0.1" },
     { name = "httpx2", specifier = ">=2.18.0" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "starlette", specifier = ">=1.10.0" },
