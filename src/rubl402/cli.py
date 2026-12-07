@@ -1,4 +1,4 @@
-"""Команды: rubl402 serve, rubl402 demo, rubl402 revoke."""
+"""Команды: rubl402 serve, rubl402 demo, rubl402 saas, rubl402 revoke."""
 
 import argparse
 import asyncio
@@ -105,6 +105,44 @@ def _demo(args: argparse.Namespace) -> int:
         uvicorn.run(stand, host=args.host, port=args.port, log_level="warning")
     except RuntimeError as exc:
         return _fail(str(exc))
+    return 0
+
+
+def _saas(args: argparse.Namespace) -> int:
+    """Режим сервиса: много продавцов в одном процессе, секрет обязателен."""
+    from rubl402.saas.crypto import require_secret
+
+    try:
+        secret = require_secret(os.environ.get("SAAS_SECRET_KEY"))
+        settings = load_settings()
+    except ValueError as exc:
+        return _fail(str(exc))
+    if args.host not in LOCAL_BINDS and not settings.public_host:
+        return _fail("для нелокального --host задайте PUBLIC_HOST")
+    data_dir = Path(args.data_dir).resolve()
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        return _fail(f"нет доступа к папке данных: {data_dir}")
+    lock = _lock(str(data_dir / "control.db"))
+    if lock is None:
+        return _fail("сервис на этой папке данных уже запущен")
+    import uvicorn
+
+    from rubl402.saas.web import SaasApp
+
+    with lock:
+        app = SaasApp(
+            data_dir,
+            secret,
+            public_host=settings.public_host,
+            bind_host=args.host,
+            bind_port=args.port,
+        )
+        try:
+            uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+        except RuntimeError as exc:
+            return _fail(str(exc))
     return 0
 
 
@@ -254,6 +292,13 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument("--host", default="127.0.0.1")
     demo.add_argument("--port", type=int, default=8000)
     demo.set_defaults(run=_demo)
+    saas = sub.add_parser("saas", help="сервис для многих продавцов")
+    saas.add_argument("--host", default="127.0.0.1")
+    saas.add_argument("--port", type=int, default=8000)
+    saas.add_argument(
+        "--data-dir", required=True, help="папка control.db и данных продавцов"
+    )
+    saas.set_defaults(run=_saas)
     revoke = sub.add_parser("revoke", help="отозвать ключ покупателя")
     revoke.add_argument("account_id", type=int)
     revoke.set_defaults(run=_revoke)
