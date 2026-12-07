@@ -41,9 +41,9 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 <script src="/static/demo.js" defer></script>
 </head><body><main>
 <header><span class="brand">Рубль<span class="mark">-402</span></span>
-<div class="modes"><span class="chip" id="mode-yookassa">ЮKassa: …</span><span class="chip" id="mode-cashier">Кассир: …</span></div>
+<div class="modes"><span class="chip" id="mode-yookassa">Провайдер: …</span><span class="chip" id="mode-cashier">Кассир: …</span></div>
 <button class="quiet" id="reset" type="button">Сбросить демо</button></header>
-<div class="title"><h1>Ваш MCP-сервер или API начинает брать деньги с ИИ-агентов. В рублях, одной командой.</h1><p class="lead">Агент без баланса получает отказ и счёт ЮKassa, человек платит по ссылке. Это учебный стенд: платежи не настоящие, регистрация не нужна, стенд общий.</p></div>
+<div class="title"><h1>Ваш MCP-сервер или API начинает брать деньги с ИИ-агентов. В рублях, одной командой.</h1><p class="lead">Агент без баланса получает отказ и ссылку на оплату, человек платит по ней. Платёжного провайдера выбирает продавец: ЮKassa или Продамус. Это учебный стенд: платежи не настоящие, регистрация не нужна, стенд общий.</p></div>
 <div class="tabs" role="tablist">
 <button type="button" role="tab" id="tab-agent" aria-selected="true" aria-controls="view-agent">Агент-покупатель</button>
 <button type="button" role="tab" id="tab-owner" aria-selected="false" aria-controls="view-owner" tabindex="-1">Кабинет владельца</button>
@@ -52,22 +52,22 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 <section id="view-agent" role="tabpanel" aria-labelledby="tab-agent"><div class="layout">
 <div class="stack">
 <article class="scenario hero"><h2>Платный вызов без денег</h2><p>Агент вызывает платный инструмент и получает отказ, просит пополнение и получает счёт от Кассира. Человек платит, агент повторяет вызов и видит остаток. Каждый шаг в ленте — настоящий вызов MCP к шлюзу.</p><button class="primary" type="button" data-scenario="paid_call">Показать, как агент платит</button>
-<ul class="promises"><li>Цену задаёт прайс продавца, а не модель: модель выбирает только пакет из списка.</li><li>Платит человек по ссылке: агент получает ссылку на счёт и не может оплатить сам.</li><li>Ревизор сверяет платежи ЮKassa с журналом шлюза и сообщает владельцу о расхождении.</li></ul></article>
+<ul class="promises"><li>Цену задаёт прайс продавца, а не модель: модель выбирает только пакет из списка.</li><li>Платит человек по ссылке: агент получает ссылку на счёт и не может оплатить сам.</li><li>Ревизор сверяет платежи провайдера с журналом шлюза и сообщает владельцу о расхождении.</li></ul></article>
 <section class="more"><h2>Ещё сценарии</h2><ul class="more-list">
 <li><div><strong>Попробовать обмануть кассира</strong><p>Просьба зачислить бесплатно и назначить свою цену.</p></div><button class="quiet" type="button" data-scenario="cheat">Запустить</button></li>
-<li><div><strong>Ревизор находит расхождение</strong><p>В ЮKassa есть оплата, которой нет в журнале шлюза.</p></div><button class="quiet" type="button" data-scenario="audit">Запустить</button></li>
+<li><div><strong>Ревизор находит расхождение</strong><p>У провайдера есть оплата, которой нет в журнале шлюза.</p></div><button class="quiet" type="button" data-scenario="audit">Запустить</button></li>
 <li><div><strong>Подключить второй сервер</strong><p>Что делает <code>rubl402 init</code> с калькулятором доставки. Файлы пишутся только во временную папку.</p></div><button class="quiet" type="button" data-scenario="second_server">Показать</button></li>
 </ul><p class="more-note">Есть свой MCP-сервер? <button class="linkish" type="button" data-goto="connect">Предложить прайс для него</button></p></section>
 </div>
 <section class="log"><div class="section-head"><h2>Переписка агента со шлюзом</h2><output id="state" role="status"></output></div>
 <ol class="feed" id="feed"></ol><p class="empty" id="no-feed">Выберите сценарий слева.</p>
-<div class="payrow" id="payrow" hidden><button class="primary" type="button" id="pay">Оплатить (тест)</button><p>Это роль человека: настоящих денег нет, счёт отмечается оплаченным в заглушке ЮKassa.</p></div></section>
+<div class="payrow" id="payrow" hidden><button class="primary" type="button" id="pay">Оплатить (тест)</button><p>Это роль человека: настоящих денег нет, счёт отмечается оплаченным в заглушке платёжного провайдера.</p></div></section>
 </div></section>
 
 <section id="view-owner" role="tabpanel" aria-labelledby="tab-owner" hidden>
 <div class="metric"><p>Выручка сегодня · UTC</p><strong id="revenue">—</strong></div>
 <div class="layout">
-<section class="log"><div class="section-head"><h2>Вызовы MCP ЮKassa</h2><span>Последние 50</span></div>
+<section class="log"><div class="section-head"><h2>Платёжные вызовы</h2><span>Последние 50</span></div>
 <table class="tools"><thead><tr><th>Время</th><th>Инструмент</th><th>Результат</th></tr></thead><tbody id="calls"></tbody></table><p class="empty" id="no-calls" hidden>Вызовов пока нет.</p></section>
 <div class="stack">
 <section class="log"><div class="section-head"><h2>Счета ждут оплаты</h2></div><table><thead><tr><th>Счёт</th><th>Сумма</th></tr></thead><tbody id="pending"></tbody></table><p class="empty" id="no-pending" hidden>Нет счетов в ожидании.</p></section>
@@ -88,6 +88,6 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 <h2 class="sub">Запустить шлюз перед этим сервером</h2>
 <pre class="cmd" id="probe-commands"></pre>
 <div class="actions"><button class="quiet" type="button" id="probe-copy">Копировать команды</button><output id="copy-state" role="status"></output></div>
-<p class="note">Токен магазина ЮKassa и ключ модели задайте в окружении, в команды их не вставляйте.</p></section>
+<p class="note">Токен магазина провайдера и ключ модели задайте в окружении, в команды их не вставляйте.</p></section>
 </div></section>
 </main></body></html>

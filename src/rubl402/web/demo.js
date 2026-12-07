@@ -236,7 +236,7 @@ async function refresh() {
         const response = await fetch("/demo/data.json", {cache: "no-store"});
         if (!response.ok) throw new Error("нет данных");
         const data = await response.json();
-        document.getElementById("mode-yookassa").textContent = "ЮKassa: " + data.mode.yookassa;
+        document.getElementById("mode-yookassa").textContent = "Провайдер: " + data.mode.yookassa;
         document.getElementById("mode-cashier").textContent = "Кассир: " + data.mode.cashier;
         if (data.example) exampleUrl = data.example;
         renderOwner(data);

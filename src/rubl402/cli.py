@@ -288,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.set_defaults(run=_serve)
-    demo = sub.add_parser("demo", help="демо-стенд с заглушкой ЮKassa")
+    demo = sub.add_parser("demo", help="демо-стенд с заглушкой платёжного провайдера")
     demo.add_argument("--host", default="127.0.0.1")
     demo.add_argument("--port", type=int, default=8000)
     demo.set_defaults(run=_demo)
@@ -317,7 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     choice.add_argument(
         "--intent-id", help="локальный номер просроченного намерения без внешнего ID"
     )
-    release.add_argument("--reason", default="Проверено владельцем в кабинете ЮKassa")
+    release.add_argument(
+        "--reason", default="Проверено владельцем в кабинете платёжного провайдера"
+    )
     release.set_defaults(run=_owner)
     args = parser.parse_args(argv)
     return args.run(args)
