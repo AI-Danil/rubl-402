@@ -87,8 +87,10 @@ class GatewayRegistry:
         monotonic: Callable[[], float] = time.monotonic,
         wall: Callable[[], datetime] | None = None,
         prodamus_transport=None,
+        receipt_secret: str = "",
     ) -> None:
         self._prodamus_transport = prodamus_transport  # подмена сети в тестах
+        self._receipt_secret = receipt_secret
         self._db = db
         self._dir = data_dir
         self._public_host = public_host
@@ -205,6 +207,7 @@ class GatewayRegistry:
             payment_provider="prodamus" if prodamus else "yookassa",
             prodamus_form_url=gw.prodamus_form_url,
             prodamus_secret_key=prodamus_key,
+            receipt_secret_key=self._receipt_secret,
         )
         provider_transport = None
         if prodamus and self._prodamus_transport is None:

@@ -11,6 +11,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from datetime import UTC, datetime
 
 from rubl402.auth import address_key
 from rubl402.cashier import Settler, TopupUnavailable
@@ -18,6 +19,7 @@ from rubl402.guard import GuardError
 from rubl402.ledger import MAX_TEXT, EventThrottle, InsufficientFunds, Ledger
 from rubl402.money import rub_text
 from rubl402.prices import PriceList
+from rubl402.receipts import META_KEY, ReceiptSigner, digest
 from rubl402.upstream import CallOutcome, ToolDef, Upstream, UpstreamError
 from rubl402.yookassa import YooKassaUnavailable
 
@@ -67,6 +69,7 @@ class Gateway:
         *,
         upstream_timeout: float = UPSTREAM_TIMEOUT_S,
         free_per_address: int | None = None,
+        receipts: ReceiptSigner | None = None,
     ) -> None:
         self._ledger = ledger
         self._prices = prices
@@ -80,6 +83,7 @@ class Gateway:
         self._needed: OrderedDict[int, int] = OrderedDict()
         self._flights: set[asyncio.Task] = set()
         self._free_per_address = free_per_address
+        self._receipts = receipts
         # занятые слоты продавца: всего, по счетам и (для счетов без зачислений) по адресам
         self._slots_total = 0
         self._slots_account: dict[int, int] = {}
@@ -445,7 +449,11 @@ class Gateway:
             if not closed:
                 return _error(f"списание отменено, повторите вызов {name}")
             self._needed.pop(account_id, None)
-            return self._deliver(reply)
+            out = self._deliver(reply)
+            receipt = self._receipt(account_id, name, arguments, price, entry_id, out)
+            if receipt is not None:
+                out.meta = {META_KEY: receipt}
+            return out
         except asyncio.CancelledError:
             self._reverse(account_id, entry_id)
             raise
@@ -454,6 +462,48 @@ class Gateway:
             ok = self._reverse(account_id, entry_id)
             self._event(kind, f"{name}: {text}", account_id)
             return self._refusal(ok, name, "продавец не вернул результат")
+
+    def _receipt(
+        self,
+        account_id: int,
+        name: str,
+        arguments: dict,
+        price: int,
+        entry_id: int,
+        out: CallOutcome,
+    ) -> dict | None:
+        """Квитанция закрытого списания. Её сбой результат покупателя не отнимает:
+        деньги уже списаны, и отказ здесь означал бы оплату без результата."""
+        signer = self._receipts
+        if signer is None:
+            return None
+        try:
+            fixed = {
+                "v": 1,
+                "type": "rubl402.receipt",
+                "gateway": self._ledger.gateway_tag(),
+                "entry": entry_id,
+                "account": account_id,
+                "tool": name,
+                "amount_kopecks": price,
+                "currency": "RUB",
+                "issued_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "arguments_sha256": digest(arguments),
+                "result_sha256": digest(
+                    {"text": out.text, "structured": out.structured, "parts": out.parts}
+                ),
+            }
+            return self._ledger.add_receipt(
+                entry_id,
+                lambda seq, prev: signer.sign({**fixed, "seq": seq, "prev": prev}),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._event(
+                "receipt_failed",
+                f"{name}: квитанция не выдана: {type(exc).__name__}",
+                account_id,
+            )
+            return None
 
     # --- «нужна оплата» ------------------------------------------------------
 

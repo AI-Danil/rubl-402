@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
+from rubl402.receipts import body_hash
+
 MAX_TEXT = 2000
 RETENTION = timedelta(days=30)
 NOTIFICATION_RETENTION = timedelta(days=90)  # сырые уведомления дольше событий
@@ -114,6 +116,17 @@ CREATE TRIGGER IF NOT EXISTS entries_no_update BEFORE UPDATE ON entries
 BEGIN SELECT RAISE(ABORT, 'ledger entries are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS entries_no_delete BEFORE DELETE ON entries
 BEGIN SELECT RAISE(ABORT, 'ledger entries are append-only'); END;
+CREATE TABLE IF NOT EXISTS receipts (
+    seq INTEGER PRIMARY KEY,
+    entry_id INTEGER NOT NULL UNIQUE REFERENCES entries(id),
+    hash TEXT NOT NULL,
+    receipt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON receipts
+BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON receipts
+BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
 CREATE TABLE IF NOT EXISTS open_charges (
     entry_id INTEGER PRIMARY KEY REFERENCES entries(id)
 );
@@ -462,6 +475,46 @@ class Ledger:
     def reverse(self, entry_id: int) -> None:
         with self._tx() as db:
             self._reverse(db, entry_id)
+
+    # --- квитанции ---------------------------------------------------------
+
+    def add_receipt(self, entry_id: int, build: Callable[[int, str], dict]) -> dict:
+        """Квитанция списания; повторный вызов возвращает уже выданную.
+
+        Номер и хэш предыдущей квитанции читаются в той же транзакции, что и
+        запись: две квитанции не могут сослаться на одну предыдущую.
+        """
+        with self._tx() as db:
+            row = db.execute(
+                "SELECT receipt FROM receipts WHERE entry_id = ?", (entry_id,)
+            ).fetchone()
+            if row:
+                return json.loads(row["receipt"])
+            last = db.execute(
+                "SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            seq, prev = (last["seq"] + 1, last["hash"]) if last else (1, "")
+            receipt = build(seq, prev)
+            db.execute(
+                "INSERT INTO receipts(seq, entry_id, hash, receipt, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (
+                    seq,
+                    entry_id,
+                    body_hash(receipt["body"]),
+                    json.dumps(receipt, ensure_ascii=False),
+                    _ts(_now()),
+                ),
+            )
+            return receipt
+
+    def receipt(self, entry_id: int) -> dict | None:
+        rows = self._q("SELECT receipt FROM receipts WHERE entry_id = ?", (entry_id,))
+        return json.loads(rows[0]["receipt"]) if rows else None
+
+    def receipts(self) -> list[dict]:
+        rows = self._q("SELECT receipt FROM receipts ORDER BY seq")
+        return [json.loads(r["receipt"]) for r in rows]
 
     def recover_open_charges(self) -> int:
         with self._tx() as db:

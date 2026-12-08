@@ -167,6 +167,35 @@ async def _probe_bot(settings):
         ledger.close()
 
 
+def _check_receipts(args: argparse.Namespace) -> int:
+    """Проверка журнала квитанций: подписи, нумерация и связь каждой с предыдущей."""
+    from rubl402.receipts import ReceiptSigner, check_chain
+
+    try:
+        path = args.db or load_settings().db_path
+        secret = os.environ.get("RECEIPT_SECRET_KEY") or os.environ.get(
+            "SAAS_SECRET_KEY"
+        )
+        keys = ReceiptSigner(secret).public_keys()
+    except ValueError as exc:
+        return _fail(str(exc))
+    if not Path(path).is_file():
+        return _fail("База шлюза не найдена")
+    ledger = Ledger(path)
+    try:
+        chain = ledger.receipts()
+    finally:
+        ledger.close()
+    broken = check_chain(chain, keys)
+    if broken is not None:
+        return _fail(
+            f"Журнал квитанций расходится на записи {broken} из {len(chain)}: "
+            "подпись неверна, запись изменена или пропущена."
+        )
+    print(f"Квитанций: {len(chain)}. Подписи верны, журнал цел.")
+    return 0
+
+
 def _owner(args):
     try:
         path = load_settings().db_path
@@ -302,6 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     revoke = sub.add_parser("revoke", help="отозвать ключ покупателя")
     revoke.add_argument("account_id", type=int)
     revoke.set_defaults(run=_revoke)
+    check = sub.add_parser(
+        "check-receipts", help="проверить подписи и целостность журнала квитанций"
+    )
+    check.add_argument("--db", help="база шлюза; по умолчанию DB_PATH")
+    check.set_defaults(run=_check_receipts)
     for name, help_text in (
         ("approve", "подтвердить компенсацию"),
         ("reject", "отклонить компенсацию"),

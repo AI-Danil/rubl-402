@@ -37,6 +37,8 @@ class Settings:
     prodamus_secret_key: str = field(default="", repr=False)
     prodamus_demo_mode: bool = False
     audit_interval_seconds: float = 300.0
+    # пусто — квитанции выключены; короткий секрет останавливает запуск
+    receipt_secret_key: str = field(default="", repr=False)
 
 
 PROVIDERS = ("yookassa", "prodamus")

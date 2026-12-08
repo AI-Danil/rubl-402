@@ -40,6 +40,7 @@ from rubl402.notify import (
     quiet_http_logs,
 )
 from rubl402.prices import load_prices
+from rubl402.receipts import KEYS_PATH, ReceiptSigner
 from rubl402.saas.transport import checked_transport
 from rubl402.textsafe import strip_links
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
@@ -336,6 +337,8 @@ def _to_result(out: CallOutcome) -> types.CallToolResult:
     data: dict = {"content": content, "isError": out.is_error}
     if out.structured is not None:
         data["structuredContent"] = out.structured
+    if out.meta:
+        data["_meta"] = out.meta
     return types.CallToolResult.model_validate(data)
 
 
@@ -447,12 +450,22 @@ def build_app(
             topup_mode=settings.topup_mode,
             invoices_enabled=settings.invoices_enabled,
         )
+        signer = None
+        if settings.receipt_secret_key:
+            signer = ReceiptSigner(settings.receipt_secret_key)
+            receipt_keys = signer.public_keys()
+
+            async def receipt_keys_page(request: Request) -> Response:
+                return JSONResponse(receipt_keys, headers=_HEADERS)
+
+            extra_routes.append(Route(KEYS_PATH, receipt_keys_page))
         gateway = Gateway(
             ledger,
             prices,
             upstream,
             cashier,
             free_per_address=settings.max_concurrent_free_per_address,
+            receipts=signer,
         )
         auditor = Auditor(
             llm, audit_yk, ledger, prices, notifier, clock=clock, now=wall

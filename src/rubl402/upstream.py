@@ -31,6 +31,8 @@ class CallOutcome:
     structured: dict | None = None
     # нетекстовые части MCP (image, audio, resource, resource_link) как есть
     parts: list[dict] = field(default_factory=list)
+    # служебные данные шлюза для поля _meta ответа MCP; продавец их не задаёт
+    meta: dict | None = None
 
 
 class Upstream(Protocol):

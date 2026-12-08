@@ -44,6 +44,7 @@ from rubl402.money import to_kopecks
 from rubl402.onboard import select_tools
 from rubl402.prices import PriceList, default_prices, load_prices, save_prices
 from rubl402.prodamus import NOTIFY_PATH, check_form_url, check_secret
+from rubl402.receipts import KEYS_PATH, ReceiptSigner
 from rubl402.saas import pages
 from rubl402.saas.crypto import (
     MAX_PASSWORD,
@@ -131,6 +132,10 @@ class SaasApp:
     ) -> None:
         self._prodamus_transport = prodamus_transport
         self._box = TokenBox(secret)  # короткий секрет отклоняется здесь
+        # ключ квитанций один на сервис; от ключа шифрования токенов он независим:
+        # у вывода ключей разные метки
+        self._receipt_secret = secret
+        self._receipt_keys = ReceiptSigner(secret).public_keys()
         self._dir = Path(data_dir)
         self._public_host = public_host
         self._bind = (bind_host, bind_port)
@@ -158,6 +163,7 @@ class SaasApp:
         self._routes = Starlette(
             routes=[
                 Route("/", self._index),
+                Route(KEYS_PATH, self._receipt_keys_page),
                 Route("/signup", self._signup_page, methods=["GET", "POST"]),
                 Route("/login", self._login_page, methods=["GET", "POST"]),
                 Route("/logout", self._logout, methods=["POST"]),
@@ -190,6 +196,7 @@ class SaasApp:
             max_active=self._max_active,
             wall=self._wall,
             prodamus_transport=self._prodamus_transport,
+            receipt_secret=self._receipt_secret,
         )
         try:
             yield
@@ -356,6 +363,9 @@ class SaasApp:
         if not self._host_ok(request):
             return self._plain(403, "чужой адрес")
         return self._page(pages.index())
+
+    async def _receipt_keys_page(self, request: Request) -> Response:
+        return JSONResponse(self._receipt_keys, headers=_GATEWAY_HEADERS)
 
     async def _signup_page(self, request: Request) -> Response:
         return await self._auth(request, "signup")

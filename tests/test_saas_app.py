@@ -683,6 +683,30 @@ async def test_gateway_without_configuration_answers_503(tmp_path):
         assert response.status_code == 503 and "не настроен" in response.text
 
 
+async def test_paid_call_in_service_carries_a_verifiable_receipt(tmp_path, seller_base):
+    from rubl402 import receipts
+
+    async with running(tmp_path, seller_base) as (_app, site):
+        a = site("198.51.100.1")
+        await a.signup("a@example.com")
+        page = await a.connect(seller_base, name="Лавка А")
+        slug = slug_of(page)
+        issued = await a.post("/cabinet/keys/new", {"csrf": csrf_of(page)})
+        key = re.search(r'id="new-key">(r402_[^<]+)<', issued.text).group(1)
+        async with a.buyer(slug, key) as session:
+            await session.call_tool("r402_topup", {"request": "оплатить вызовы"})
+        page = await a.cabinet()
+        row = re.search(r'name="payment" value="(\d+)"', page).group(1)
+        await a.post("/cabinet/pay", {"csrf": csrf_of(page), "payment": row})
+        async with a.buyer(slug, key) as session:
+            result = await session.call_tool("company_check", {"inn": "7707083893"})
+        keys = (await a.http.get(receipts.KEYS_PATH)).json()
+        receipt = result.meta[receipts.META_KEY]
+        assert receipts.verify(receipt, keys) is True
+        assert receipt["body"]["amount_kopecks"] == PRICE_KOPECKS
+        assert SECRET not in str(keys)
+
+
 async def test_two_sellers_are_isolated(tmp_path, seller_base):
     async with running(tmp_path, seller_base) as (app, site):
         a, b = site("198.51.100.1"), site("198.51.100.2")
