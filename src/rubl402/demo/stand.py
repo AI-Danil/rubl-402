@@ -56,6 +56,7 @@ from rubl402.llm import LLM, LLMUnavailable, OpenAICompatLLM
 from rubl402.money import rub_text
 from rubl402.onboard import propose_prices, select_tools
 from rubl402.prices import load_prices, save_prices
+from rubl402.receipts import KEYS_PATH, ReceiptSigner, verify_detail
 from rubl402.textsafe import clean_model_text
 from rubl402.upstream import McpUpstream, ToolDef
 
@@ -251,6 +252,9 @@ class DemoStand:
         self._public_host = public_host
         self._bind = (bind_host, bind_port)
         self._wall = wall or (lambda: datetime.now(UTC))
+        # ключ квитанций живёт, пока жив процесс стенда: сброс базы его не меняет
+        self._receipt_secret = secrets.token_urlsafe(48)
+        self._receipt_keys = ReceiptSigner(self._receipt_secret).public_keys()
         self._run_limit = RateLimiter(run_limit, 60)
         self._reset_limit = RateLimiter(reset_limit, 60)
         self._data_limit = RateLimiter(data_limit, 60)
@@ -281,6 +285,8 @@ class DemoStand:
                 Route("/demo/run", self._run, methods=["POST"]),
                 Route("/demo/pay", self._pay, methods=["POST"]),
                 Route("/demo/reset", self._reset, methods=["POST"]),
+                Route("/demo/receipt/check", self._receipt_check, methods=["POST"]),
+                Route(KEYS_PATH, self._receipt_keys_page),
                 Route("/demo/probe", self._probe, methods=["POST"]),
                 Route("/static/demo.js", self._script),
             ]
@@ -343,6 +349,7 @@ class DemoStand:
             public_host=self._public_host,
             # сверку по расписанию отключаем: Ревизор запускается сценарием
             audit_interval_seconds=86400.0,
+            receipt_secret_key=self._receipt_secret,
         )
         app = build_app(
             settings,
@@ -517,7 +524,9 @@ class DemoStand:
         return self._json(
             {
                 "mode": self.mode(),
-                "panel": panel_payload(stack.ledger, self._wall, safe),
+                "panel": panel_payload(
+                    stack.ledger, self._wall, safe, self._receipt_keys
+                ),
                 "pending_invoices": pending,
                 "example": self._example_url(),
             }
@@ -636,6 +645,36 @@ class DemoStand:
             return self._json(
                 await self._guarded(self._finish_paid(run_id, run), "paid_call")
             )
+
+    async def _receipt_keys_page(self, request: Request) -> Response:
+        return self._json(self._receipt_keys)
+
+    async def _receipt_check(self, request: Request) -> Response:
+        """Проверка одной квитанции по каждой подписи. С `tamper` проверяется
+        копия с суммой на копейку больше; сама база при этом не меняется."""
+        if (denied := self._limited(request, self._data_limit)) is not None:
+            return denied
+        body = await self._body(request, {"seq", "tamper"})
+        if isinstance(body, Response):
+            return body
+        seq, tamper = body["seq"], body["tamper"]
+        if type(seq) is not int or not 0 < seq < 2**31 or type(tamper) is not bool:
+            return self._json({"error": "неверный запрос"}, 400)
+        receipt = self.stack.ledger.receipt_by_seq(seq)
+        if receipt is None:
+            return self._json({"error": "квитанция не найдена или стенд сброшен"}, 404)
+        if tamper:
+            receipt["body"]["amount_kopecks"] += 1
+        detail = await asyncio.to_thread(verify_detail, receipt, self._receipt_keys)
+        return self._json(
+            {
+                "seq": seq,
+                "tampered": tamper,
+                "amount_kopecks": receipt["body"]["amount_kopecks"],
+                "signatures": detail,
+                "ok": all(detail.values()) and bool(detail),
+            }
+        )
 
     async def _reset(self, request: Request) -> Response:
         if (denied := self._limited(request, self._reset_limit)) is not None:

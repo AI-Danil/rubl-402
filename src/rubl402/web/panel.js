@@ -47,6 +47,26 @@ function renderPanel(data) {
         item.append(time, element("strong", event.kind), element("p", event.text));
         return item;
     });
+    renderReceipts(data.receipts);
+}
+
+function renderReceipts(receipts) {
+    document.getElementById("receipts-box").hidden = !receipts;
+    if (!receipts) return;
+    document.getElementById("receipts-count").textContent = "Всего " + receipts.count;
+    updateRows("receipts", receipts.items, item => {
+        const row = document.createElement("tr");
+        const tool = element("td", item.tool, "mono");
+        tool.append(element("small", "отпечаток " + item.hash + "…", "details"));
+        row.append(element("td", String(item.seq), "mono"), tool,
+            element("td", rubText(item.amount_kopecks), "mono"),
+            element("td", item.ok ? "Сходятся" : "Не сходятся", item.ok ? "ok" : "error"));
+        return row;
+    });
+    const anchor = receipts.anchor;
+    document.getElementById("receipts-anchor").textContent = anchor
+        ? "Журнал до квитанции № " + anchor.seq + " заверен отметкой времени в " + anchor.calendar + "."
+        : "Журнал не заверен во внешнем календаре: настройка RECEIPT_ANCHOR_URLS не задана.";
 }
 
 async function refresh() {

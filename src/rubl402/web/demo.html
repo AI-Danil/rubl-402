@@ -35,6 +35,7 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 .more-note{color:var(--muted);font-size:.85rem;margin-top:.5rem;border-top:1px solid var(--line);padding-top:.6rem}.linkish{border:0;background:none;padding:0;min-height:0;color:var(--accent);text-decoration:underline;font-size:inherit}
 .probe{display:grid;gap:.7rem;padding-top:.9rem}.probe label{font-size:.85rem;color:var(--muted)}.probe input{font:inherit;font-family:MedeoMono,monospace;font-size:.85rem;color:var(--ink);background:var(--paper);border:1px solid var(--ink);border-radius:0;padding:.6rem .7rem;min-height:2.75rem;width:100%}.probe input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}.actions{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}.note{color:var(--muted);font-size:.82rem}.actions+.note{margin-top:.7rem}
 .prices td:last-child,.prices th:last-child{text-align:right;white-space:nowrap}.prices .src{display:block;color:var(--muted);font-size:.75rem;white-space:normal}.sub{font-size:1rem;margin:1.2rem 0 .6rem}.cmd{margin:0 0 .8rem;padding:.8rem;background:var(--paper);border:1px solid var(--line);font:.8rem/1.5 MedeoMono,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.receipts li{flex-wrap:wrap}.receipts .actions{flex:none}.receipts .verdict{flex-basis:100%;font-size:.82rem;margin:0}.receipts .verdict span{display:inline-block;margin-right:.9em;white-space:nowrap}
 [hidden]{display:none!important}th{white-space:nowrap;overflow-wrap:normal}.tools td:first-child,.tools td:last-child{white-space:nowrap}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 </style>
@@ -67,8 +68,14 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}th,td{text-align:left;
 <section id="view-owner" role="tabpanel" aria-labelledby="tab-owner" hidden>
 <div class="metric"><p>Выручка сегодня · UTC</p><strong id="revenue">—</strong></div>
 <div class="layout">
+<div class="stack">
 <section class="log"><div class="section-head"><h2>Платёжные вызовы</h2><span>Последние 50</span></div>
 <table class="tools"><thead><tr><th>Время</th><th>Инструмент</th><th>Результат</th></tr></thead><tbody id="calls"></tbody></table><p class="empty" id="no-calls" hidden>Вызовов пока нет.</p></section>
+<section class="log" id="receipts-box"><div class="section-head"><h2>Квитанции</h2><span id="receipts-count"></span></div>
+<p class="note">Каждое списание шлюз подтверждает квитанцией с тремя подписями: Ed25519, постквантовой ML-DSA-65 и по алгоритму ГОСТ 34.10-2012. Квитанция верна, только когда сходятся все три. Проверьте любую, а потом ту же с суммой на копейку больше.</p>
+<ul class="more-list receipts" id="receipts"></ul><p class="empty" id="no-receipts" hidden>Квитанций пока нет: запустите сценарий «Платный вызов без денег».</p>
+<p class="note" id="receipts-anchor"></p></section>
+</div>
 <div class="stack">
 <section class="log"><div class="section-head"><h2>Счета ждут оплаты</h2></div><table><thead><tr><th>Счёт</th><th>Сумма</th></tr></thead><tbody id="pending"></tbody></table><p class="empty" id="no-pending" hidden>Нет счетов в ожидании.</p></section>
 <section class="log"><div class="section-head"><h2>Счета покупателей</h2></div><table><thead><tr><th>Счёт</th><th>Баланс</th><th>Долг</th></tr></thead><tbody id="accounts"></tbody></table><p class="empty" id="no-accounts" hidden>Пока нет счетов.</p></section>

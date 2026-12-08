@@ -10,6 +10,7 @@ from rubl402.demo.probe import (
     MSG_URL,
 )
 from rubl402.money import rub_text, to_value
+from rubl402.receipts import KEYS_PATH
 
 CSS = """
 @font-face{font-family:Medeo;src:url("/static/fonts/MedeoSansVariable.woff2") format("woff2");font-weight:100 900;font-display:swap}
@@ -376,5 +377,42 @@ def _summary_block(view: dict) -> str:
         out.append("</ul>")
     else:
         out.append('<p class="note">Событий пока нет.</p>')
+    out.append(_receipts_part(view.get("receipts")))
     out.append("</section>")
+    return "".join(out)
+
+
+def _receipts_part(receipts: dict | None) -> str:
+    if not receipts:
+        return ""
+    out = [
+        '<h2 style="margin-top:1.2rem">Квитанции</h2>',
+        (
+            '<p class="note">Каждое списание подтверждено квитанцией с тремя подписями: '
+            "Ed25519, постквантовой ML-DSA-65 и по алгоритму ГОСТ 34.10-2012. "
+            f'Всего выдано: <span id="receipts-count">{esc(receipts["count"])}</span>. '
+            f'Открытые ключи для проверки: <a href="{esc(KEYS_PATH)}">{esc(KEYS_PATH)}</a>.</p>'
+        ),
+    ]
+    if receipts["items"]:
+        out.append(
+            '<table id="receipts"><thead><tr><th>№</th><th>Инструмент</th>'
+            "<th>Сумма</th><th>Подписи</th></tr></thead><tbody>"
+        )
+        for item in receipts["items"][:10]:
+            verdict = "сходятся" if item["ok"] else "НЕ сходятся"
+            out.append(
+                f"<tr><td>{esc(item['seq'])}</td><td>{esc(item['tool'])}</td>"
+                f'<td data-kopecks="{esc(item["amount_kopecks"])}">{esc(rub_text(item["amount_kopecks"]))}</td>'
+                f"<td>{verdict}</td></tr>"
+            )
+        out.append("</tbody></table>")
+    else:
+        out.append('<p class="note">Квитанций пока нет.</p>')
+    anchor = receipts["anchor"]
+    if anchor:
+        out.append(
+            f'<p class="note">Журнал до квитанции № {esc(anchor["seq"])} заверен '
+            f"отметкой времени в {esc(anchor['calendar'])}.</p>"
+        )
     return "".join(out)

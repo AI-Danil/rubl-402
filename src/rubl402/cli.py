@@ -138,6 +138,7 @@ def _saas(args: argparse.Namespace) -> int:
             public_host=settings.public_host,
             bind_host=args.host,
             bind_port=args.port,
+            anchor_urls=settings.receipt_anchor_urls,
         )
         try:
             uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
@@ -193,6 +194,43 @@ def _check_receipts(args: argparse.Namespace) -> int:
             "подпись неверна, запись изменена или пропущена."
         )
     print(f"Квитанций: {len(chain)}. Подписи верны, журнал цел.")
+    return 0
+
+
+def _export_anchor(args: argparse.Namespace) -> int:
+    """Последнее заверение журнала — двумя файлами для клиента OpenTimestamps."""
+    from rubl402.anchor import ots_file
+    from rubl402.receipts import canonical
+
+    try:
+        path = args.db or load_settings().db_path
+    except ValueError as exc:
+        return _fail(str(exc))
+    if not Path(path).is_file():
+        return _fail("База шлюза не найдена")
+    ledger = Ledger(path)
+    try:
+        anchor = ledger.last_anchor()
+        receipt = ledger.receipt_by_seq(anchor["seq"]) if anchor else None
+    finally:
+        ledger.close()
+    if anchor is None or receipt is None:
+        return _fail("Журнал ещё не заверялся")
+    out = Path(args.out)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        body = out / f"receipt-{anchor['seq']}.json"
+        body.write_bytes(canonical(receipt["body"]))
+        proof = out / f"{body.name}.ots"
+        proof.write_bytes(ots_file(bytes.fromhex(anchor["hash"]), anchor["proof"]))
+    except OSError:
+        return _fail(f"нет доступа к папке: {out}")
+    print(
+        f"Квитанция № {anchor['seq']}, заверена {anchor['created_at']:%Y-%m-%d %H:%M} UTC "
+        f"через {anchor['calendar']}.\nПроверка: ots verify {proof}\n"
+        "Блокчейн подтверждает запись через несколько часов; до этого сначала "
+        f"выполните: ots upgrade {proof}"
+    )
     return 0
 
 
@@ -336,6 +374,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     check.add_argument("--db", help="база шлюза; по умолчанию DB_PATH")
     check.set_defaults(run=_check_receipts)
+    export = sub.add_parser(
+        "export-anchor", help="выгрузить последнее заверение журнала в блокчейне"
+    )
+    export.add_argument("--db", help="база шлюза; по умолчанию DB_PATH")
+    export.add_argument("--out", default=".", help="папка для двух файлов")
+    export.set_defaults(run=_export_anchor)
     for name, help_text in (
         ("approve", "подтвердить компенсацию"),
         ("reject", "отклонить компенсацию"),

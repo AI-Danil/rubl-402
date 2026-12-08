@@ -88,7 +88,9 @@ class GatewayRegistry:
         wall: Callable[[], datetime] | None = None,
         prodamus_transport=None,
         receipt_secret: str = "",
+        anchor_urls: str = "",
     ) -> None:
+        self._anchor_urls = anchor_urls
         self._prodamus_transport = prodamus_transport  # подмена сети в тестах
         self._receipt_secret = receipt_secret
         self._db = db
@@ -208,6 +210,7 @@ class GatewayRegistry:
             prodamus_form_url=gw.prodamus_form_url,
             prodamus_secret_key=prodamus_key,
             receipt_secret_key=self._receipt_secret,
+            receipt_anchor_urls=self._anchor_urls if self._receipt_secret else "",
         )
         provider_transport = None
         if prodamus and self._prodamus_transport is None:

@@ -705,6 +705,10 @@ async def test_paid_call_in_service_carries_a_verifiable_receipt(tmp_path, selle
         assert receipts.verify(receipt, keys) is True
         assert receipt["body"]["amount_kopecks"] == PRICE_KOPECKS
         assert SECRET not in str(keys)
+        # продавец видит квитанцию в кабинете, покупатель чужого продавца — нет
+        page = await a.cabinet()
+        assert 'id="receipts-count">1<' in page and "сходятся" in page
+        assert "НЕ сходятся" not in page and receipts.KEYS_PATH in page
 
 
 async def test_two_sellers_are_isolated(tmp_path, seller_base):

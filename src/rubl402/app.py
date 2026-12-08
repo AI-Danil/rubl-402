@@ -26,6 +26,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from rubl402 import prodamus
+from rubl402.anchor import Stamper, anchor_once, parse_urls
 from rubl402.auditor import Auditor
 from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
 from rubl402.cashier import Cashier
@@ -40,7 +41,7 @@ from rubl402.notify import (
     quiet_http_logs,
 )
 from rubl402.prices import load_prices
-from rubl402.receipts import KEYS_PATH, ReceiptSigner
+from rubl402.receipts import KEYS_PATH, ReceiptSigner, body_hash, verify_cached
 from rubl402.saas.transport import checked_transport
 from rubl402.textsafe import strip_links
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
@@ -114,7 +115,48 @@ def panel_safe_text(settings):
     return safe_text
 
 
-def panel_payload(ledger, wall, safe_text):
+RECEIPTS_SHOWN = 20
+
+
+def receipts_payload(ledger, receipt_keys):
+    """Квитанции для экранов. None — квитанции выключены, показывать нечего.
+
+    `ok` — исход проверки всех подписей прямо сейчас, а не признак из базы:
+    запись, изменённая в обход шлюза, краснеет при следующем обновлении.
+    """
+    if receipt_keys is None:
+        return None
+    items = []
+    for receipt in ledger.recent_receipts(RECEIPTS_SHOWN):
+        body = receipt.get("body", {})
+        items.append(
+            {
+                "seq": body.get("seq"),
+                "tool": str(body.get("tool", ""))[:100],
+                "amount_kopecks": body.get("amount_kopecks"),
+                "issued_at": body.get("issued_at"),
+                "hash": body_hash(body)[:16],
+                "ok": verify_cached(receipt, receipt_keys),
+            }
+        )
+    head = ledger.receipt_head()
+    last = ledger.last_anchor()
+    anchor = None
+    if last is not None:
+        anchor = {
+            "seq": last["seq"],
+            "calendar": last["calendar"],
+            "created_at": last["created_at"].isoformat(),
+        }
+    return {
+        "count": head[0] if head else 0,
+        "algorithms": sorted(receipt_keys["keys"]),
+        "items": items,
+        "anchor": anchor,
+    }
+
+
+def panel_payload(ledger, wall, safe_text, receipt_keys=None):
     """Данные панели владельца; тот же состав отдаёт /panel/data.json и /demo."""
     midnight = wall().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     events = [
@@ -144,10 +186,11 @@ def panel_payload(ledger, wall, safe_text):
         "accounts": ledger.accounts(),
         "events": events,
         "mcp_calls": calls,
+        "receipts": receipts_payload(ledger, receipt_keys),
     }
 
 
-def _panel_routes(settings, ledger, wall, clock):
+def _panel_routes(settings, ledger, wall, clock, receipt_keys=None):
     failures = RateLimiter(10, 60, clock)
     expected = settings.panel_password.encode()
     safe_text = panel_safe_text(settings)
@@ -193,7 +236,9 @@ def _panel_routes(settings, ledger, wall, clock):
         denied = access(request)
         if denied is not None:
             return denied
-        return JSONResponse(panel_payload(ledger, wall, safe_text), headers=_HEADERS)
+        return JSONResponse(
+            panel_payload(ledger, wall, safe_text, receipt_keys), headers=_HEADERS
+        )
 
     return [
         Route("/panel", page),
@@ -375,6 +420,7 @@ def build_app(
     bind_port: int = 8000,
     notify_url: str | None = None,
     prodamus_transport=None,
+    anchor_transport=None,
 ) -> Starlette:
     quiet_http_logs()
     clock = monotonic or time.monotonic
@@ -450,7 +496,16 @@ def build_app(
             topup_mode=settings.topup_mode,
             invoices_enabled=settings.invoices_enabled,
         )
-        signer = None
+        signer = receipt_keys = stamper = None
+        if settings.receipt_anchor_urls:
+            if not settings.receipt_secret_key:
+                raise ValueError(
+                    "RECEIPT_ANCHOR_URLS задан без RECEIPT_SECRET_KEY: заверять нечего"
+                )
+            stamper = Stamper(
+                parse_urls("RECEIPT_ANCHOR_URLS", settings.receipt_anchor_urls),
+                anchor_transport,
+            )
         if settings.receipt_secret_key:
             signer = ReceiptSigner(settings.receipt_secret_key)
             receipt_keys = signer.public_keys()
@@ -560,7 +615,7 @@ def build_app(
         custom_starlette_routes=[
             Route("/", index),
             Route("/keys", create_key, methods=["POST"]),
-            *_panel_routes(settings, ledger, wall, clock),
+            *_panel_routes(settings, ledger, wall, clock, receipt_keys),
             *extra_routes,
             Mount("/static/fonts", app=StaticFiles(directory=WEB_DIR / "fonts")),
         ],
@@ -586,6 +641,17 @@ def build_app(
                         _audit_loop(auditor, settings.audit_interval_seconds)
                     )
                 )
+                if stamper is not None:
+                    tasks.append(
+                        asyncio.create_task(
+                            _anchor_loop(
+                                ledger,
+                                stamper,
+                                wall,
+                                settings.receipt_anchor_interval_seconds,
+                            )
+                        )
+                    )
                 yield state
             finally:
                 for task in tasks:
@@ -608,6 +674,7 @@ def build_app(
     app.state.cashier = cashier
     app.state.auditor = auditor
     app.state.notifier = notifier
+    app.state.receipt_keys = receipt_keys
     return app
 
 
@@ -648,6 +715,31 @@ async def _outbox_loop(ledger, notifier):
             await deliver_outbox(ledger, notifier)
         except Exception:  # noqa: BLE001 - журнал мог быть временно занят
             _log.warning("Очередь уведомлений будет проверена повторно")
+
+
+ANCHOR_CHECK_EVERY_S = 600.0
+
+
+async def anchor_tick(ledger, stamper, wall, interval) -> None:
+    """Один такт заверения. Сбой календаря — событие, а не остановка шлюза."""
+    try:
+        seq = await anchor_once(ledger, stamper, wall(), timedelta(seconds=interval))
+    except Exception as exc:  # noqa: BLE001 - отмена (BaseException) не глотается
+        last = ledger.last_event_at("anchor_failed")
+        if last is None or wall() - last > timedelta(hours=1):
+            ledger.add_event(
+                "anchor_failed",
+                f"Журнал квитанций не заверен: {type(exc).__name__}; повтор позже",
+            )
+        return
+    if seq is not None:
+        ledger.add_event("receipts_anchored", f"Журнал заверен по квитанцию № {seq}")
+
+
+async def _anchor_loop(ledger, stamper, wall, interval):
+    while True:
+        await anchor_tick(ledger, stamper, wall, interval)
+        await asyncio.sleep(min(ANCHOR_CHECK_EVERY_S, interval))
 
 
 async def _audit_loop(auditor, interval):

@@ -49,7 +49,14 @@ async def test_access_and_data_headers(tmp_path):
             assert ok.status_code == 200
             assert "frame-ancestors 'none'" in ok.headers["content-security-policy"]
             assert ok.headers["x-content-type-options"] == "nosniff"
-        assert set(ok.json()) == {"revenue_today", "accounts", "mcp_calls", "events"}
+        assert set(ok.json()) == {
+            "revenue_today",
+            "accounts",
+            "mcp_calls",
+            "events",
+            "receipts",
+        }
+        assert ok.json()["receipts"] is None  # без ключа квитанций показывать нечего
         assert ok.headers["cache-control"] == "no-store"
         js = await client.get("/static/panel.js")
         assert (

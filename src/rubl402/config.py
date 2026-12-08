@@ -39,6 +39,9 @@ class Settings:
     audit_interval_seconds: float = 300.0
     # пусто — квитанции выключены; короткий секрет останавливает запуск
     receipt_secret_key: str = field(default="", repr=False)
+    # календари OpenTimestamps через запятую; пусто — наружу ничего не уходит
+    receipt_anchor_urls: str = ""
+    receipt_anchor_interval_seconds: float = 86400.0
 
 
 PROVIDERS = ("yookassa", "prodamus")
@@ -111,7 +114,7 @@ def load_settings() -> Settings:
                     f"{name}: ожидается JSON-объект с дополнительными полями"
                 )
             values[f.name] = body
-        elif f.name == "audit_interval_seconds":
+        elif f.name in ("audit_interval_seconds", "receipt_anchor_interval_seconds"):
             values[f.name] = _parse_interval(name, raw)
         elif f.name in (
             "calls_per_minute_per_address",

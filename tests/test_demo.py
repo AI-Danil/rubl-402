@@ -350,3 +350,85 @@ async def test_public_host_origin_is_allowed():
             headers={"Origin": "https://other.example.test"},
         )
         assert wrong.status_code == 403
+
+
+async def paid_receipt(client):
+    first = await run(client, "paid_call")
+    paid = await client.post("/demo/pay", json={"run": first["run"]})
+    assert paid.status_code == 200
+    return (await data(client))["panel"]["receipts"]
+
+
+async def test_receipt_is_shown_and_passes_all_three_signatures():
+    async with stand() as (_, client):
+        assert (await data(client))["panel"]["receipts"]["items"] == []
+        shown = await paid_receipt(client)
+        assert shown["count"] == 1 and shown["anchor"] is None
+        assert shown["algorithms"] == ["ed25519", "gost-34.10-2012-256", "ml-dsa-65"]
+        (item,) = shown["items"]
+        assert item["amount_kopecks"] == PRICE and item["ok"] is True
+        check = await client.post(
+            "/demo/receipt/check", json={"seq": item["seq"], "tamper": False}
+        )
+        assert check.status_code == 200
+        assert check.json() == {
+            "seq": item["seq"],
+            "tampered": False,
+            "amount_kopecks": PRICE,
+            "signatures": dict.fromkeys(shown["algorithms"], True),
+            "ok": True,
+        }
+
+
+async def test_receipt_with_changed_amount_fails_every_signature():
+    async with stand() as (_, client):
+        (item,) = (await paid_receipt(client))["items"]
+        forged = await client.post(
+            "/demo/receipt/check", json={"seq": item["seq"], "tamper": True}
+        )
+        body = forged.json()
+        assert body["ok"] is False and body["amount_kopecks"] == PRICE + 1
+        assert set(body["signatures"].values()) == {False}
+        assert len(body["signatures"]) == 3
+        # подмена проверялась на копии: журнал и его квитанция не изменились
+        (after,) = (await data(client))["panel"]["receipts"]["items"]
+        assert after == item
+        honest = await client.post(
+            "/demo/receipt/check", json={"seq": item["seq"], "tamper": False}
+        )
+        assert honest.json()["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"seq": 1},
+        {"seq": "1", "tamper": False},
+        {"seq": True, "tamper": False},
+        {"seq": 0, "tamper": False},
+        {"seq": 1, "tamper": 1},
+        {"seq": 1, "tamper": False, "extra": 1},
+    ],
+)
+async def test_receipt_check_rejects_malformed_requests(payload):
+    async with stand() as (_, client):
+        await paid_receipt(client)
+        response = await client.post("/demo/receipt/check", json=payload)
+        assert response.status_code == 400
+
+
+async def test_receipt_check_of_unknown_number_is_not_found():
+    async with stand() as (_, client):
+        response = await client.post(
+            "/demo/receipt/check", json={"seq": 7, "tamper": False}
+        )
+        assert response.status_code == 404
+
+
+async def test_demo_script_draws_receipts_and_both_check_buttons():
+    async with stand() as (_, client):
+        page = (await client.get("/demo")).text
+        script = (await client.get("/static/demo.js")).text
+    for mark in ('id="receipts"', 'id="no-receipts"', 'id="receipts-anchor"'):
+        assert mark in page
+    assert "/demo/receipt/check" in script and "Подменить сумму" in script

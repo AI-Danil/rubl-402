@@ -61,6 +61,74 @@ function renderOwner(data) {
         item.append(time, element("strong", event.kind), element("p", event.text));
         return item;
     });
+    renderReceipts(panel.receipts);
+}
+
+const SIGNATURES = {
+    "ed25519": "Ed25519",
+    "ml-dsa-65": "ML-DSA-65",
+    "gost-34.10-2012-256": "ГОСТ 34.10-2012",
+};
+// Итоги проверок живут вне разметки: список перерисовывается каждые три секунды.
+const receiptChecks = new Map();
+
+function verdictNode(check) {
+    const line = element("p", "", "verdict");
+    const lead = check.error ? check.error
+        : check.tampered
+            ? "Сумма подменена на " + rubText(check.amount_kopecks) + ": "
+            : "Квитанция как в журнале: ";
+    line.append(element("span", lead));
+    for (const [name, good] of Object.entries(check.signatures || {})) {
+        line.append(element("span", (SIGNATURES[name] || name) + (good ? " сходится" : " не сходится"),
+            good ? "ok" : "error"));
+    }
+    return line;
+}
+
+async function checkReceipt(seq, tamper) {
+    let check;
+    try {
+        check = await post("/demo/receipt/check", {seq, tamper});
+    } catch (error) {
+        check = {error: error.message};
+    }
+    receiptChecks.set(seq, check);
+    refresh();
+}
+
+function renderReceipts(receipts) {
+    const box = document.getElementById("receipts-box");
+    box.hidden = !receipts;
+    if (!receipts) return;
+    document.getElementById("receipts-count").textContent = "Всего " + receipts.count;
+    for (const seq of receiptChecks.keys()) {
+        if (!receipts.items.some(item => item.seq === seq)) receiptChecks.delete(seq);
+    }
+    updateRows("receipts", receipts.items, item => {
+        const row = document.createElement("li");
+        const text = document.createElement("div");
+        text.append(element("strong", "№ " + item.seq + " · " + item.tool + " · " + rubText(item.amount_kopecks)),
+            element("p", "отпечаток " + item.hash + "… · " + (item.ok ? "подписи сходятся" : "подписи НЕ сходятся"),
+                item.ok ? "mono" : "mono error"));
+        const actions = element("div", "", "actions");
+        const honest = element("button", "Проверить", "quiet");
+        honest.type = "button";
+        honest.addEventListener("click", () => checkReceipt(item.seq, false));
+        const forged = element("button", "Подменить сумму", "quiet");
+        forged.type = "button";
+        forged.addEventListener("click", () => checkReceipt(item.seq, true));
+        actions.append(honest, forged);
+        row.append(text, actions);
+        const check = receiptChecks.get(item.seq);
+        if (check) row.append(verdictNode(check));
+        return row;
+    });
+    const anchor = receipts.anchor;
+    document.getElementById("receipts-anchor").textContent = anchor
+        ? "Журнал до квитанции № " + anchor.seq + " заверен отметкой времени в " + anchor.calendar
+            + " (" + new Date(anchor.created_at).toLocaleString("ru-RU") + "). Отметка попадает в блокчейн Биткоина за несколько часов."
+        : "На стенде заверение журнала в блокчейне выключено: оно включается на своём сервере настройкой RECEIPT_ANCHOR_URLS.";
 }
 
 async function post(path, body) {

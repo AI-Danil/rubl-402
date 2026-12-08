@@ -1,7 +1,7 @@
-"""Квитанция об оплате: две подписи (Ed25519 и ML-DSA-65) и цепочка хэшей.
+"""Квитанция об оплате: три подписи (Ed25519, ML-DSA-65, ГОСТ 34.10-2012) и цепочка.
 
-Квитанция действительна, только если верны обе подписи: постквантовая защищает от
-будущего взлома Ed25519, классическая — от ошибки в молодой ML-DSA.
+Квитанция действительна, только если верны все подписи: постквантовая защищает от
+будущего взлома классических, классические — от ошибки в молодой ML-DSA.
 """
 
 import base64
@@ -52,7 +52,9 @@ def test_keys_are_stable_for_one_secret_and_differ_for_another():
 
 def test_public_keys_hold_no_secret_and_name_both_algorithms(signer):
     keys = signer.public_keys()
-    assert keys["alg"] == "Ed25519+ML-DSA-65" and keys["key_id"] == signer.key_id
+    assert keys["alg"] == "Ed25519+ML-DSA-65+GOST-34.10-2012-256"
+    assert keys["key_id"] == signer.key_id
+    assert len(base64.b64decode(keys["keys"]["gost-34.10-2012-256"])) == 64
     assert len(base64.b64decode(keys["keys"]["ed25519"])) == 32
     assert len(base64.b64decode(keys["keys"]["ml-dsa-65"])) == 1952
     assert SECRET not in json.dumps(keys) and SECRET not in repr(signer)
@@ -78,7 +80,7 @@ def test_foreign_signer_fails(signer):
     assert receipts.verify(receipt, signer.public_keys()) is False
 
 
-@pytest.mark.parametrize("name", ["ed25519", "ml-dsa-65"])
+@pytest.mark.parametrize("name", ["ed25519", "ml-dsa-65", "gost-34.10-2012-256"])
 def test_each_signature_is_required(signer, name):
     """Одной верной подписи мало: вторая отсутствует или взята от чужого ключа."""
     keys = signer.public_keys()
@@ -111,6 +113,53 @@ def test_key_order_in_body_does_not_matter(signer):
     receipt = signer.sign({"b": 1, "a": "ё"})
     receipt["body"] = {"a": "ё", "b": 1}
     assert receipts.verify(receipt, signer.public_keys()) is True
+
+
+def test_streebog_matches_the_standard():
+    """Контрольный пример М1 из ГОСТ 34.11-2012 (RFC 6986, 10.1.1)."""
+    message = b"012345678901234567890123456789012345678901234567890123456789012"
+    assert receipts._streebog(message).hex() == (
+        "9d151eefd8590b89daa6ba6cb74af9275dd051026bb149a452fd84e5e57b5500"
+    )
+
+
+def test_gost_signature_is_repeatable_and_bound_to_the_message(signer):
+    """k выводится из ключа и сообщения: одинаковое сообщение — одинаковая подпись,
+    разные сообщения — разные r (иначе по двум подписям вычисляется ключ)."""
+    first = base64.b64decode(signer.sign(BODY)["signatures"]["gost-34.10-2012-256"])
+    again = base64.b64decode(signer.sign(BODY)["signatures"]["gost-34.10-2012-256"])
+    other = base64.b64decode(
+        signer.sign({**BODY, "amount_kopecks": 501})["signatures"][
+            "gost-34.10-2012-256"
+        ]
+    )
+    assert first == again and len(first) == 64 and first[:32] != other[:32]
+    # библиотека затирает переданный ей ключ: третья подпись подряд обязана сойтись
+    assert receipts.verify(signer.sign(BODY), signer.public_keys()) is True
+
+
+def test_detail_names_the_failed_signature(signer):
+    receipt = signer.sign(BODY)
+    receipt["signatures"]["ml-dsa-65"] = ReceiptSigner(OTHER).sign(BODY)["signatures"][
+        "ml-dsa-65"
+    ]
+    assert receipts.verify_detail(receipt, signer.public_keys()) == {
+        "ed25519": True,
+        "ml-dsa-65": False,
+        "gost-34.10-2012-256": True,
+    }
+
+
+def test_keys_list_decides_which_signatures_are_needed(signer):
+    """Список ключей без обязательной подписи или с неизвестной ничего не подтверждает."""
+    receipt, keys = signer.sign(BODY), signer.public_keys()
+    without_pq = {"keys": {k: v for k, v in keys["keys"].items() if k != "ml-dsa-65"}}
+    unknown = {"keys": {**keys["keys"], "rsa": keys["keys"]["ed25519"]}}
+    assert receipts.verify(receipt, without_pq) is False
+    assert receipts.verify(receipt, unknown) is False
+    assert receipts.verify_cached(receipt, keys) is True
+    receipt["body"]["amount_kopecks"] = 1
+    assert receipts.verify_cached(receipt, keys) is False
 
 
 # --- журнал квитанций -------------------------------------------------------

@@ -127,6 +127,17 @@ CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON receipts
 BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON receipts
 BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
+CREATE TABLE IF NOT EXISTS anchors (
+    seq INTEGER PRIMARY KEY REFERENCES receipts(seq),
+    hash TEXT NOT NULL,
+    calendar TEXT NOT NULL,
+    proof BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS anchors_no_update BEFORE UPDATE ON anchors
+BEGIN SELECT RAISE(ABORT, 'anchors are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS anchors_no_delete BEFORE DELETE ON anchors
+BEGIN SELECT RAISE(ABORT, 'anchors are append-only'); END;
 CREATE TABLE IF NOT EXISTS open_charges (
     entry_id INTEGER PRIMARY KEY REFERENCES entries(id)
 );
@@ -515,6 +526,45 @@ class Ledger:
     def receipts(self) -> list[dict]:
         rows = self._q("SELECT receipt FROM receipts ORDER BY seq")
         return [json.loads(r["receipt"]) for r in rows]
+
+    def recent_receipts(self, limit: int) -> list[dict]:
+        """Последние квитанции, новые первыми."""
+        rows = self._q(
+            "SELECT receipt FROM receipts ORDER BY seq DESC LIMIT ?", (limit,)
+        )
+        return [json.loads(r["receipt"]) for r in rows]
+
+    def receipt_by_seq(self, seq: int) -> dict | None:
+        rows = self._q("SELECT receipt FROM receipts WHERE seq = ?", (seq,))
+        return json.loads(rows[0]["receipt"]) if rows else None
+
+    def receipt_head(self) -> tuple[int, str] | None:
+        """Номер и хэш последней квитанции: то, что заверяется снаружи."""
+        rows = self._q("SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1")
+        return (rows[0]["seq"], rows[0]["hash"]) if rows else None
+
+    # --- заверение журнала -------------------------------------------------
+
+    def add_anchor(self, seq: int, digest: str, calendar: str, proof: bytes) -> None:
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO anchors(seq, hash, calendar, proof, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (seq, digest, calendar[:200], bytes(proof), _ts(_now())),
+            )
+
+    def last_anchor(self) -> dict | None:
+        rows = self._q("SELECT * FROM anchors ORDER BY seq DESC LIMIT 1")
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "seq": row["seq"],
+            "hash": row["hash"],
+            "calendar": row["calendar"],
+            "proof": bytes(row["proof"]),
+            "created_at": _dt(row["created_at"]),
+        }
 
     def recover_open_charges(self) -> int:
         with self._tx() as db:
