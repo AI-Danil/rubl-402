@@ -19,8 +19,9 @@ from pathlib import Path
 
 from httpcore2 import AsyncNetworkBackend
 
+from rubl402.anchor import parse_urls
 from rubl402.app import _public_base, build_app
-from rubl402.config import Settings
+from rubl402.config import Settings, parse_anchor_interval
 from rubl402.demo.probe import Examples, Resolver, system_resolver
 from rubl402.demo.yookassa_stub import FakeYooKassa
 from rubl402.gateway import UPSTREAM_TIMEOUT_S
@@ -32,6 +33,7 @@ from rubl402.upstream import McpUpstream
 MAX_ACTIVE = 50
 CLOSE_WAIT_S = 30
 AUDIT_INTERVAL_S = 300.0
+ANCHOR_INTERVAL_ENV = "RECEIPT_ANCHOR_INTERVAL_SECONDS"
 
 
 class NotConfigured(Exception):
@@ -89,8 +91,16 @@ class GatewayRegistry:
         prodamus_transport=None,
         receipt_secret: str = "",
         anchor_urls: str = "",
+        anchor_interval: float | None = None,
     ) -> None:
+        # Адреса и интервал проверяются здесь, при запуске сервиса: шлюз продавца
+        # собирается при первом обращении, и ошибка настройки там роняла бы
+        # шлюзы всех продавцов вместо отказа запуска.
+        if anchor_urls:
+            parse_urls("RECEIPT_ANCHOR_URLS", anchor_urls)
         self._anchor_urls = anchor_urls
+        raw = "86400" if anchor_interval is None else repr(float(anchor_interval))
+        self._anchor_interval = parse_anchor_interval(ANCHOR_INTERVAL_ENV, raw)
         self._prodamus_transport = prodamus_transport  # подмена сети в тестах
         self._receipt_secret = receipt_secret
         self._db = db
@@ -211,6 +221,7 @@ class GatewayRegistry:
             prodamus_secret_key=prodamus_key,
             receipt_secret_key=self._receipt_secret,
             receipt_anchor_urls=self._anchor_urls if self._receipt_secret else "",
+            receipt_anchor_interval_seconds=self._anchor_interval,
         )
         provider_transport = None
         if prodamus and self._prodamus_transport is None:
@@ -243,6 +254,8 @@ class GatewayRegistry:
                 bind_port=self._bind[1],
                 notify_url=self.notify_url(gw.slug),
                 prodamus_transport=self._prodamus_transport or provider_transport,
+                # в тестовом режиме продавца платежи принимает заглушка ЮKassa
+                livemode=not test,
             )
             stop, ready = asyncio.Event(), asyncio.Event()
 

@@ -489,35 +489,64 @@ class Ledger:
 
     # --- квитанции ---------------------------------------------------------
 
+    @staticmethod
+    def _receipt_head(db: sqlite3.Connection) -> tuple[int, str] | None:
+        """Хэш считается от тела последней квитанции, а не берётся из колонки
+        hash: колонку можно поправить в обход шлюза, и тогда наружу на заверение
+        и в поле prev следующей квитанции ушёл бы хэш, которого нет в журнале."""
+        row = db.execute(
+            "SELECT seq, receipt FROM receipts ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return row["seq"], body_hash(json.loads(row["receipt"])["body"])
+
     def add_receipt(self, entry_id: int, build: Callable[[int, str], dict]) -> dict:
         """Квитанция списания; повторный вызов возвращает уже выданную.
 
-        Номер и хэш предыдущей квитанции читаются в той же транзакции, что и
-        запись: две квитанции не могут сослаться на одну предыдущую.
+        build(seq, prev) подписывает и потому вызывается вне транзакции и вне
+        замка журнала: подпись ГОСТ занимает десятки миллисекунд, и всё это время
+        ни одно списание, зачисление или отмена не могли бы записаться. Расплата —
+        за время подписи голова цепочки может уйти вперёд (другой поток, другое
+        соединение, другой процесс). Поэтому вставка в короткой транзакции сама
+        сверяет, что голова та же, по которой собрана квитанция; если нет —
+        квитанция собирается заново. Без этой сверки две квитанции получили бы
+        один номер или сослались бы на одну предыдущую, и журнал разошёлся бы
+        навсегда: записи только дописываются. Цикл конечен: каждый проигранный
+        круг означает, что чья-то квитанция записана.
         """
-        with self._tx() as db:
-            row = db.execute(
-                "SELECT receipt FROM receipts WHERE entry_id = ?", (entry_id,)
-            ).fetchone()
-            if row:
-                return json.loads(row["receipt"])
-            last = db.execute(
-                "SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            seq, prev = (last["seq"] + 1, last["hash"]) if last else (1, "")
+        while True:
+            with self._lock:
+                issued = self.receipt(entry_id)
+                head = self._receipt_head(self._db)
+            if issued is not None:
+                return issued
+            seq, prev = (head[0] + 1, head[1]) if head else (1, "")
             receipt = build(seq, prev)
-            db.execute(
-                "INSERT INTO receipts(seq, entry_id, hash, receipt, created_at) "
-                "VALUES (?,?,?,?,?)",
-                (
-                    seq,
-                    entry_id,
-                    body_hash(receipt["body"]),
-                    json.dumps(receipt, ensure_ascii=False),
-                    _ts(_now()),
-                ),
-            )
-            return receipt
+            body = receipt["body"]
+            if body.get("seq") != seq or body.get("prev") != prev:
+                # ошибка сборщика, а не гонка: повтор дал бы то же самое
+                raise ValueError("квитанция собрана не для своего места в цепочке")
+            with self._tx() as db:
+                row = db.execute(
+                    "SELECT receipt FROM receipts WHERE entry_id = ?", (entry_id,)
+                ).fetchone()
+                if row:
+                    return json.loads(row["receipt"])
+                if self._receipt_head(db) != head:
+                    continue
+                db.execute(
+                    "INSERT INTO receipts(seq, entry_id, hash, receipt, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (
+                        seq,
+                        entry_id,
+                        body_hash(body),
+                        json.dumps(receipt, ensure_ascii=False),
+                        _ts(_now()),
+                    ),
+                )
+                return receipt
 
     def receipt(self, entry_id: int) -> dict | None:
         rows = self._q("SELECT receipt FROM receipts WHERE entry_id = ?", (entry_id,))
@@ -540,8 +569,8 @@ class Ledger:
 
     def receipt_head(self) -> tuple[int, str] | None:
         """Номер и хэш последней квитанции: то, что заверяется снаружи."""
-        rows = self._q("SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1")
-        return (rows[0]["seq"], rows[0]["hash"]) if rows else None
+        with self._lock:
+            return self._receipt_head(self._db)
 
     # --- заверение журнала -------------------------------------------------
 
@@ -565,6 +594,34 @@ class Ledger:
             "proof": bytes(row["proof"]),
             "created_at": _dt(row["created_at"]),
         }
+
+    def anchors(self) -> list[dict]:
+        """Все заверения по порядку номеров: с ними сверяется журнал квитанций."""
+        return [
+            {
+                "seq": row["seq"],
+                "hash": row["hash"],
+                "calendar": row["calendar"],
+                "proof": bytes(row["proof"]),
+                "created_at": _dt(row["created_at"]),
+            }
+            for row in self._q("SELECT * FROM anchors ORDER BY seq")
+        ]
+
+    def settled_charges(self) -> dict[int, int]:
+        """Закрытые списания: номер записи → сумма в копейках.
+
+        Закрытое — деньги взяты окончательно: записи нет среди открытых и у неё
+        нет отмены. Только на такие списания выдаются квитанции.
+        """
+        rows = self._q(
+            "SELECT e.id, -e.amount AS amount FROM entries e "
+            "WHERE e.kind = 'charge' "
+            "AND NOT EXISTS (SELECT 1 FROM open_charges o WHERE o.entry_id = e.id) "
+            "AND NOT EXISTS (SELECT 1 FROM entries r "
+            "WHERE r.kind = 'reversal' AND r.charge_ref = e.id)"
+        )
+        return {row["id"]: row["amount"] for row in rows}
 
     def recover_open_charges(self) -> int:
         with self._tx() as db:

@@ -102,6 +102,7 @@ def panel_safe_text(settings):
             settings.panel_password,
             settings.upstream_token,
             settings.prodamus_secret_key,
+            settings.receipt_secret_key,
             *settings.llm_extra_headers.values(),
         )
         if v
@@ -421,6 +422,7 @@ def build_app(
     notify_url: str | None = None,
     prodamus_transport=None,
     anchor_transport=None,
+    livemode: bool = False,
 ) -> Starlette:
     quiet_http_logs()
     clock = monotonic or time.monotonic
@@ -521,6 +523,7 @@ def build_app(
             cashier,
             free_per_address=settings.max_concurrent_free_per_address,
             receipts=signer,
+            livemode=livemode,
         )
         auditor = Auditor(
             llm, audit_yk, ledger, prices, notifier, clock=clock, now=wall
@@ -718,43 +721,74 @@ async def _outbox_loop(ledger, notifier):
 
 
 ANCHOR_CHECK_EVERY_S = 600.0
+# После неудачи календарь не опрашивается чаще раза в минуту, какой бы интервал
+# ни стоял в настройках: иначе недоступный календарь получал бы сотни запросов
+# в секунду.
+ANCHOR_RETRY_MIN_S = 60.0
+# Нижняя граница паузы и после удачного круга: ноль или отрицательный интервал
+# не должен превращать цикл в непрерывное чтение базы.
+ANCHOR_IDLE_MIN_S = 1.0
 
 
-async def anchor_tick(ledger, stamper, wall, interval) -> None:
-    """Один такт заверения. Сбой календаря — событие, а не остановка шлюза."""
+async def anchor_tick(ledger, stamper, wall, interval) -> bool:
+    """Один такт заверения. Сбой календаря — событие, а не остановка шлюза.
+
+    False — заверить не удалось. Запись события сама может упереться в занятую
+    базу; это не должно ни скрыть исход такта, ни уронить цикл.
+    """
     try:
         seq = await anchor_once(ledger, stamper, wall(), timedelta(seconds=interval))
     except Exception as exc:  # noqa: BLE001 - отмена (BaseException) не глотается
-        last = ledger.last_event_at("anchor_failed")
-        if last is None or wall() - last > timedelta(hours=1):
-            ledger.add_event(
-                "anchor_failed",
-                f"Журнал квитанций не заверен: {type(exc).__name__}; повтор позже",
-            )
-        return
+        try:
+            last = ledger.last_event_at("anchor_failed")
+            if last is None or wall() - last > timedelta(hours=1):
+                ledger.add_event(
+                    "anchor_failed",
+                    f"Журнал квитанций не заверен: {type(exc).__name__}; повтор позже",
+                )
+        except Exception:  # noqa: BLE001
+            _log.warning("Журнал квитанций не заверен, событие не записано")
+        return False
     if seq is not None:
-        ledger.add_event("receipts_anchored", f"Журнал заверен по квитанцию № {seq}")
+        try:
+            ledger.add_event(
+                "receipts_anchored", f"Журнал заверен по квитанцию № {seq}"
+            )
+        except Exception:  # noqa: BLE001 - заверение уже записано, это только отметка
+            _log.warning("Журнал заверен, событие об этом не записано")
+    return True
 
 
-async def _anchor_loop(ledger, stamper, wall, interval):
+async def _anchor_loop(ledger, stamper, wall, interval, sleep=asyncio.sleep):
     while True:
-        await anchor_tick(ledger, stamper, wall, interval)
-        await asyncio.sleep(min(ANCHOR_CHECK_EVERY_S, interval))
+        try:
+            ok = await anchor_tick(ledger, stamper, wall, interval)
+        except Exception:  # noqa: BLE001 - один сбой не останавливает заверение навсегда
+            _log.warning("Сбой заверения журнала, повтор на следующем круге")
+            ok = False
+        pause = min(ANCHOR_CHECK_EVERY_S, max(ANCHOR_IDLE_MIN_S, interval))
+        await sleep(pause if ok else max(pause, ANCHOR_RETRY_MIN_S))
 
 
-async def _audit_loop(auditor, interval):
+async def _audit_loop(auditor, interval, sleep=asyncio.sleep):
     while True:
-        await asyncio.sleep(interval)
+        await sleep(interval)
         for action in (auditor.run_once, auditor.daily_report):
             try:
                 await action()
             except Exception:  # noqa: BLE001 - один сбой не останавливает следующий такт
-                auditor.ledger.add_event(
-                    "auditor_crashed", "Сбой фоновой сверки, повтор на следующем такте"
-                )
-                auditor.ledger.enqueue_notice(
-                    "Сбой фоновой сверки, повтор на следующем такте"
-                )
+                # сверка могла упасть как раз из-за занятой базы, и тогда запись
+                # о сбое упадёт тоже: цикл это переживает и пробует на следующем такте
+                try:
+                    auditor.ledger.add_event(
+                        "auditor_crashed",
+                        "Сбой фоновой сверки, повтор на следующем такте",
+                    )
+                    auditor.ledger.enqueue_notice(
+                        "Сбой фоновой сверки, повтор на следующем такте"
+                    )
+                except Exception:  # noqa: BLE001
+                    _log.warning("Сбой фоновой сверки, событие не записано")
 
 
 async def _on_start(

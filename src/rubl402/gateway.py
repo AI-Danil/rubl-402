@@ -70,7 +70,12 @@ class Gateway:
         upstream_timeout: float = UPSTREAM_TIMEOUT_S,
         free_per_address: int | None = None,
         receipts: ReceiptSigner | None = None,
+        livemode: bool = False,
     ) -> None:
+        # Строка "false" из настроек истинна и молча сделала бы тестовый шлюз
+        # боевым, поэтому принимается только настоящий bool.
+        if not isinstance(livemode, bool):
+            raise TypeError("livemode: нужно True или False")
         self._ledger = ledger
         self._prices = prices
         self._upstream = upstream
@@ -84,6 +89,14 @@ class Gateway:
         self._flights: set[asyncio.Task] = set()
         self._free_per_address = free_per_address
         self._receipts = receipts
+        # Попадает в тело квитанции под подпись. По умолчанию False: шлюз, которому
+        # забыли сказать режим, выдаёт квитанции «деньги ненастоящие», а не наоборот.
+        self._livemode = livemode
+        # Квитанции этого шлюза выдаются по одной. Цепочку бережёт не этот замок, а
+        # сверка головы при вставке (Ledger.add_receipt); замок нужен, чтобы
+        # одновременные вызовы не подписывали по одной и той же голове (все, кроме
+        # одного, переподписывали бы зря) и не занимали ожиданием все потоки пула.
+        self._receipt_turn = asyncio.Lock()
         # занятые слоты продавца: всего, по счетам и (для счетов без зачислений) по адресам
         self._slots_total = 0
         self._slots_account: dict[int, int] = {}
@@ -450,7 +463,9 @@ class Gateway:
                 return _error(f"списание отменено, повторите вызов {name}")
             self._needed.pop(account_id, None)
             out = self._deliver(reply)
-            receipt = self._receipt(account_id, name, arguments, price, entry_id, out)
+            receipt = await self._receipt(
+                account_id, name, arguments, price, entry_id, out
+            )
             if receipt is not None:
                 out.meta = {META_KEY: receipt}
             return out
@@ -463,7 +478,7 @@ class Gateway:
             self._event(kind, f"{name}: {text}", account_id)
             return self._refusal(ok, name, "продавец не вернул результат")
 
-    def _receipt(
+    async def _receipt(
         self,
         account_id: int,
         name: str,
@@ -473,7 +488,11 @@ class Gateway:
         out: CallOutcome,
     ) -> dict | None:
         """Квитанция закрытого списания. Её сбой результат покупателя не отнимает:
-        деньги уже списаны, и отказ здесь означал бы оплату без результата."""
+        деньги уже списаны, и отказ здесь означал бы оплату без результата.
+
+        Подпись идёт в отдельном потоке: ГОСТ на чистом Python считает десятки
+        миллисекунд, и в цикле событий на это время замерли бы все покупатели.
+        """
         signer = self._receipts
         if signer is None:
             return None
@@ -487,16 +506,21 @@ class Gateway:
                 "tool": name,
                 "amount_kopecks": price,
                 "currency": "RUB",
+                "livemode": self._livemode,
                 "issued_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "arguments_sha256": digest(arguments),
                 "result_sha256": digest(
                     {"text": out.text, "structured": out.structured, "parts": out.parts}
                 ),
             }
-            return self._ledger.add_receipt(
-                entry_id,
-                lambda seq, prev: signer.sign({**fixed, "seq": seq, "prev": prev}),
-            )
+
+            def build(seq: int, prev: str) -> dict:
+                return signer.sign({**fixed, "seq": seq, "prev": prev})
+
+            async with self._receipt_turn:
+                return await asyncio.to_thread(
+                    self._ledger.add_receipt, entry_id, build
+                )
         except Exception as exc:  # noqa: BLE001
             self._event(
                 "receipt_failed",

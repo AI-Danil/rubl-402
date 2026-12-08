@@ -42,8 +42,11 @@ MIN_SECRET = 32
 _CONTEXT = b"rubl402-receipt-v1"
 _INFO = b"rubl402-receipt-keys-v1"
 _ED, _ML, _GOST = "ed25519", "ml-dsa-65", "gost-34.10-2012-256"
-# без этих двух квитанция не считается подписанной, что бы ни стояло в списке ключей
-_REQUIRED = frozenset({_ED, _ML})
+# Набор подписей — ровно эти три, что бы ни стояло в списке ключей и в квитанции.
+# Меньше — квитанцию «подписал» бы тот, кто сломал один алгоритм и убрал остальные
+# из списка; лишнее имя — подпись, которую здесь проверить нечем.
+_REQUIRED = frozenset({_ED, _ML, _GOST})
+_ENVELOPE = frozenset({"body", "alg", "key_id", "signatures"})
 _GOST_CURVE = gostcrypto.gostsignature.CURVES_R_1323565_1_024_2019[
     "id-tc26-gost-3410-2012-256-paramSetB"
 ]
@@ -68,10 +71,35 @@ def _scalar(raw: bytes) -> bytearray:
 
 
 def canonical(value: object) -> bytes:
-    """Один и тот же объект — одни и те же байты, в каком бы порядке ни шли ключи."""
+    """Один и тот же объект — одни и те же байты, в каком бы порядке ни шли ключи.
+
+    NaN и Infinity — ValueError: в JSON их нет, и другой разборщик прочёл бы
+    подписанные байты иначе или не прочёл бы вовсе.
+    """
     return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
+
+
+def _no_floats(value: object) -> None:
+    """В теле квитанции дробей нет: деньги — целые копейки, остальное — строки.
+    Дробь разные языки печатают по-разному (500.0, 5e2), и подпись под ней
+    перестала бы сходиться у проверяющего не на Python."""
+    if isinstance(value, float):
+        # ValueError, как у NaN в canonical: проверка ловит один вид отказа
+        raise ValueError(  # noqa: TRY004
+            "в теле квитанции не может быть дробного числа"
+        )
+    if isinstance(value, dict):
+        for item in value.values():
+            _no_floats(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _no_floats(item)
 
 
 def digest(value: object) -> str:
@@ -83,6 +111,7 @@ def body_hash(body: dict) -> str:
 
 
 def _message(body: dict) -> bytes:
+    _no_floats(body)
     return _CONTEXT + b"\n" + canonical(body)
 
 
@@ -204,14 +233,30 @@ def verify_detail(receipt: object, keys: object) -> dict[str, bool]:
 
 
 def verify(receipt: object, keys: object) -> bool:
-    """True, только если верна подпись каждым ключом из списка и среди них есть
-    обе обязательные. На мусоре — False, а не исключение.
+    """True, только если в квитанции и в списке ключей ровно три известных
+    алгоритма, все три подписи верны, а alg и key_id квитанции совпадают со
+    списком ключей. На мусоре — False, а не исключение.
 
-    Набор подписей задаёт список ключей, а не квитанция: убрав из квитанции одну
-    подпись, её нельзя выдать за подписанную меньшим набором.
+    Конверт (alg, key_id, посторонние поля) подписью не покрыт, поэтому сверяется
+    явно: иначе к верным подписям можно приписать «alg: none» или примечание, и
+    читающий квитанцию принял бы приписанное за заверенное.
     """
+    if not isinstance(receipt, dict) or not isinstance(keys, dict):
+        return False
+    if receipt.keys() != _ENVELOPE:
+        return False
+    if receipt["alg"] != ALG or keys.get("alg") != ALG:
+        return False
+    key_id = keys.get("key_id")
+    if not isinstance(key_id, str) or not key_id or receipt["key_id"] != key_id:
+        return False
+    signatures, public = receipt["signatures"], keys.get("keys")
+    if not isinstance(signatures, dict) or not isinstance(public, dict):
+        return False
+    if signatures.keys() != _REQUIRED or public.keys() != _REQUIRED:
+        return False
     detail = verify_detail(receipt, keys)
-    return _REQUIRED <= detail.keys() and all(detail.values())
+    return detail.keys() == _REQUIRED and all(detail.values())
 
 
 _verified: OrderedDict[str, bool] = OrderedDict()
@@ -221,7 +266,10 @@ def verify_cached(receipt: dict, keys: dict) -> bool:
     """То же, что verify, но повторный показ той же квитанции не считает подписи
     заново: проверка ГОСТ на чистом Python занимает десятки миллисекунд. Ключ кеша —
     квитанция целиком и ключи, поэтому изменённая квитанция проверяется снова."""
-    mark = digest([receipt, keys])
+    try:
+        mark = digest([receipt, keys])
+    except (TypeError, ValueError):  # NaN и прочее, чего в JSON нет
+        return False
     if mark in _verified:
         _verified.move_to_end(mark)
         return _verified[mark]
@@ -231,12 +279,19 @@ def verify_cached(receipt: dict, keys: dict) -> bool:
     return result
 
 
-def check_chain(chain: list[dict], keys: dict) -> int | None:
+def check_chain(
+    chain: list[dict], keys: dict, expected_gateway: str | None = None
+) -> int | None:
     """Номер первой квитанции, на которой журнал расходится; None — журнал цел.
 
-    Проверяются подписи, сплошная нумерация с единицы и ссылка на предыдущую.
+    Проверяются подписи, сплошная нумерация с единицы, ссылка на предыдущую и то,
+    что все квитанции выданы одним шлюзом. В сервисе ключ у продавцов общий, так
+    что подписи и связи у журнала соседа верны: без сверки метки его можно
+    подложить целиком. expected_gateway — метка шлюза, чей это журнал
+    (Ledger.gateway_tag()); без неё проверяется только единство метки.
     """
     prev = ""
+    gateway = expected_gateway
     for expected, receipt in enumerate(chain, start=1):
         body = receipt.get("body") if isinstance(receipt, dict) else None
         if (
@@ -245,6 +300,10 @@ def check_chain(chain: list[dict], keys: dict) -> int | None:
             or body.get("prev") != prev
             or not verify(receipt, keys)
         ):
+            return expected
+        if expected == 1 and expected_gateway is None:
+            gateway = body.get("gateway")
+        if body.get("gateway") != gateway:
             return expected
         prev = body_hash(body)
     return None

@@ -410,3 +410,50 @@ async def test_shutdown_waits_for_started_work_then_closes_ledger(tmp_path):
         asyncio.get_running_loop().call_later(0.05, upstream.release.set)
     out = await call
     assert not out.is_error  # остановка дождалась вызова продавца
+
+
+# --- секрет квитанций и пометка «настоящие деньги» ---
+
+
+def test_receipt_secret_is_redacted_on_the_panel(tmp_path):
+    from rubl402.app import panel_safe_text
+
+    secret = "receipt-secret-" + "0123456789abcdefghij"
+    settings = make_settings(tmp_path, receipt_secret_key=secret)
+    assert secret not in panel_safe_text(settings)(f"ошибка: {secret} не подошёл")
+
+
+async def _receipt_from(app):
+    from rubl402.receipts import META_KEY
+
+    ledger = app.state.ledger
+    key = "r402_" + "k" * 12
+    account = ledger.create_account(hash_key(key))
+    register_payment(ledger, account, "pay-1", 10000, "https://pay.test/1")
+    assert ledger.credit_payment("pay-1", 10000) is True
+    async with app.router.lifespan_context(app), mcp_session(app, key) as session:
+        result = await session.call_tool("search", {"q": "x"})
+    return result.meta[META_KEY]
+
+
+@pytest.mark.parametrize("live", [True, False, None])
+async def test_receipt_says_whether_the_money_is_real(tmp_path, live):
+    """Без явного указания квитанция не боевая: забытая настройка не выдаёт
+    тестовые деньги за настоящие."""
+    from rubl402 import receipts
+
+    settings = make_settings(tmp_path, receipt_secret_key="s" * 40)
+    extra = {} if live is None else {"livemode": live}
+    app = build_app(settings, yookassa=FakeYooKassa(), upstream=FakeUpstream(), **extra)
+    receipt = await _receipt_from(app)
+    assert receipt["body"]["livemode"] is bool(live)
+    assert receipts.verify(receipt, app.state.receipt_keys) is True
+
+
+@pytest.mark.parametrize("value", ["false", 1, None])
+def test_livemode_string_does_not_build_the_app(tmp_path, value):
+    settings = make_settings(tmp_path, receipt_secret_key="s" * 40)
+    with pytest.raises(TypeError, match="livemode"):
+        build_app(
+            settings, yookassa=FakeYooKassa(), upstream=FakeUpstream(), livemode=value
+        )

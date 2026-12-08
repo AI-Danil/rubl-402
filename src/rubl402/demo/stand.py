@@ -56,7 +56,7 @@ from rubl402.llm import LLM, LLMUnavailable, OpenAICompatLLM
 from rubl402.money import rub_text
 from rubl402.onboard import propose_prices, select_tools
 from rubl402.prices import load_prices, save_prices
-from rubl402.receipts import KEYS_PATH, ReceiptSigner, verify_detail
+from rubl402.receipts import ReceiptSigner, verify_detail
 from rubl402.textsafe import clean_model_text
 from rubl402.upstream import McpUpstream, ToolDef
 
@@ -76,6 +76,11 @@ INN = "7707083893"
 SCENARIO_TIMEOUT_S = 90
 MAX_RUNS = 20
 MAX_BODY = 512
+# Проверка квитанции считает три подписи (ГОСТ на чистом Python, ~40 мс процессора):
+# кэш исходов ограничен по размеру, иначе перебор номеров растил бы память
+CHECK_CACHE_MAX = 64
+CHECK_TOO_OFTEN = "Слишком часто, подождите минуту"
+CHECK_BUSY = "Стенд занят проверкой других квитанций, подождите несколько секунд"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SELLER_DIR = REPO_ROOT / "examples" / "demo_seller"
 SHIPPING_DIR = REPO_ROOT / "examples" / "shipping_seller"
@@ -245,6 +250,8 @@ class DemoStand:
         reset_limit: int = 3,
         data_limit: int = 120,
         probe_limit: int = 4,
+        check_limit: int = 10,
+        check_parallel: int = 2,
         wall: Callable[[], datetime] | None = None,
     ) -> None:
         self._llm_config = llm if llm_cap > 0 else None
@@ -261,6 +268,15 @@ class DemoStand:
         # форма ходит по чужому адресу: предел строже, чем у сценариев
         self._probe_limit = RateLimiter(probe_limit, 60)
         self._probe_busy = asyncio.Lock()
+        # проверка квитанции дорога по процессору: свой узкий предел на адрес
+        # (общий data_limit в 120 запросов рассчитан на дешёвый data.json) и общий
+        # предел одновременных проверок на весь стенд. Ноль не значит «без предела».
+        if check_parallel < 1:
+            raise ValueError("check_parallel должен быть больше нуля")
+        self._check_limit = RateLimiter(check_limit, 60)
+        self._check_slots = check_parallel
+        self._check_running = 0
+        self._check_cache: OrderedDict[tuple[int, bool], dict] = OrderedDict()
         self._local = bind_host in ("127.0.0.1", "localhost", "::1") and not public_host
         base = _public_base(Settings(public_host=public_host), bind_host, bind_port)
         self._hosts = list(_LOCAL_HOSTS)
@@ -286,7 +302,6 @@ class DemoStand:
                 Route("/demo/pay", self._pay, methods=["POST"]),
                 Route("/demo/reset", self._reset, methods=["POST"]),
                 Route("/demo/receipt/check", self._receipt_check, methods=["POST"]),
-                Route(KEYS_PATH, self._receipt_keys_page),
                 Route("/demo/probe", self._probe, methods=["POST"]),
                 Route("/static/demo.js", self._script),
             ]
@@ -419,14 +434,22 @@ class DemoStand:
             data, status_code=status, headers={**_HEADERS, **(headers or {})}
         )
 
-    def _limited(self, request: Request, limiter: RateLimiter) -> Response | None:
+    def _limited(
+        self, request: Request, limiter: RateLimiter, text: str = "слишком часто"
+    ) -> Response | None:
         host = request.client.host if request.client else None
         if not limiter.allow(address_key(host)):
-            return self._json({"error": "слишком часто"}, 429, {"Retry-After": "60"})
+            return self._json({"error": text}, 429, {"Retry-After": "60"})
         return None
 
-    async def _body(self, request: Request, keys: set[str]):
-        """JSON-объект с ровно допустимыми ключами; иначе — готовый ответ-отказ."""
+    async def _body(
+        self, request: Request, keys: set[str], limiter: RateLimiter | None = None
+    ):
+        """JSON-объект с ровно допустимыми ключами; иначе — готовый ответ-отказ.
+
+        Предел адреса тратится только после проверки Origin и Content-Type: чужая
+        страница не должна исчерпать лимит, нужный настоящей странице стенда.
+        """
         if not (
             _match(request.headers.get("host", ""), self._hosts)
             and (
@@ -439,6 +462,11 @@ class DemoStand:
             "application/json"
         ):
             return self._json({"error": "нужен JSON"}, 415)
+        if (
+            limiter is not None
+            and (denied := self._limited(request, limiter)) is not None
+        ):
+            return denied
         raw = await request.body()
         if len(raw) > MAX_BODY:
             return self._json({"error": "слишком большой запрос"}, 413)
@@ -545,9 +573,7 @@ class DemoStand:
         )
 
     async def _probe(self, request: Request) -> Response:
-        if (denied := self._limited(request, self._probe_limit)) is not None:
-            return denied
-        body = await self._body(request, {"url"})
+        body = await self._body(request, {"url"}, self._probe_limit)
         if isinstance(body, Response):
             return body
         if self._probe_busy.locked():
@@ -618,9 +644,7 @@ class DemoStand:
         }
 
     async def _run(self, request: Request) -> Response:
-        if (denied := self._limited(request, self._run_limit)) is not None:
-            return denied
-        body = await self._body(request, {"scenario"})
+        body = await self._body(request, {"scenario"}, self._run_limit)
         if isinstance(body, Response):
             return body
         name = body["scenario"]
@@ -630,9 +654,7 @@ class DemoStand:
             return self._json(await self._guarded(self._scenario(name), name))
 
     async def _pay(self, request: Request) -> Response:
-        if (denied := self._limited(request, self._run_limit)) is not None:
-            return denied
-        body = await self._body(request, {"run"})
+        body = await self._body(request, {"run"}, self._run_limit)
         if isinstance(body, Response):
             return body
         run_id = body["run"]
@@ -646,46 +668,64 @@ class DemoStand:
                 await self._guarded(self._finish_paid(run_id, run), "paid_call")
             )
 
-    async def _receipt_keys_page(self, request: Request) -> Response:
-        return self._json(self._receipt_keys)
-
     async def _receipt_check(self, request: Request) -> Response:
         """Проверка одной квитанции по каждой подписи. С `tamper` проверяется
         копия с суммой на копейку больше; сама база при этом не меняется."""
-        if (denied := self._limited(request, self._data_limit)) is not None:
-            return denied
-        body = await self._body(request, {"seq", "tamper"})
+        body = await self._body(request, {"seq", "tamper"}, self._data_limit)
         if isinstance(body, Response):
             return body
         seq, tamper = body["seq"], body["tamper"]
         if type(seq) is not int or not 0 < seq < 2**31 or type(tamper) is not bool:
             return self._json({"error": "неверный запрос"}, 400)
-        receipt = self.stack.ledger.receipt_by_seq(seq)
+        stack = self.stack
+        # исход для неизменной квитанции не меняется: повтор не считает подписи
+        # заново и не тратит ни узкий предел, ни место среди одновременных проверок
+        cached = self._check_cache.get((seq, tamper))
+        if cached is not None:
+            self._check_cache.move_to_end((seq, tamper))
+            return self._json(cached)
+        receipt = stack.ledger.receipt_by_seq(seq)
         if receipt is None:
             return self._json({"error": "квитанция не найдена или стенд сброшен"}, 404)
+        # счётчик без await между проверкой и увеличением: цикл событий один,
+        # поэтому лишний запрос сразу получает отказ, а не встаёт в очередь. Занятый
+        # стенд не должен списывать у человека его десять проверок в минуту.
+        if self._check_running >= self._check_slots:
+            return self._json({"error": CHECK_BUSY}, 429, {"Retry-After": "10"})
+        if (
+            denied := self._limited(request, self._check_limit, CHECK_TOO_OFTEN)
+        ) is not None:
+            return denied
         if tamper:
             receipt["body"]["amount_kopecks"] += 1
-        detail = await asyncio.to_thread(verify_detail, receipt, self._receipt_keys)
-        return self._json(
-            {
-                "seq": seq,
-                "tampered": tamper,
-                "amount_kopecks": receipt["body"]["amount_kopecks"],
-                "signatures": detail,
-                "ok": all(detail.values()) and bool(detail),
-            }
-        )
+        self._check_running += 1
+        try:
+            detail = await asyncio.to_thread(verify_detail, receipt, self._receipt_keys)
+        finally:
+            self._check_running -= 1
+        result = {
+            "seq": seq,
+            "tampered": tamper,
+            "amount_kopecks": receipt["body"]["amount_kopecks"],
+            "signatures": detail,
+            "ok": all(detail.values()) and bool(detail),
+        }
+        # сброс стенда мог пройти, пока считали: исход старой базы в кэш не кладём
+        if self.stack is stack:
+            self._check_cache[(seq, tamper)] = result
+            while len(self._check_cache) > CHECK_CACHE_MAX:
+                self._check_cache.popitem(last=False)
+        return self._json(result)
 
     async def _reset(self, request: Request) -> Response:
-        if (denied := self._limited(request, self._reset_limit)) is not None:
-            return denied
-        body = await self._body(request, set())
+        body = await self._body(request, set(), self._reset_limit)
         if isinstance(body, Response):
             return body
         async with self._busy:
             new = await self._build_stack()
             old, self.stack = self.stack, new
             self.runs.clear()
+            self._check_cache.clear()
             await old.close()
         return self._json({"ok": True})
 

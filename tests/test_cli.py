@@ -129,3 +129,123 @@ def test_release_local_intent_only_after_expiry(tmp_path, monkeypatch):
         assert any("Проверка магазина" in e["text"] for e in ledger.events())
     finally:
         ledger.close()
+
+
+# --- пометка «настоящие деньги» и настройки заверения ---
+
+
+def _served_with(monkeypatch, settings):
+    """Запускает serve с подменой сборки и возвращает то, что передано в build_app."""
+    import uvicorn
+
+    import rubl402.app
+    from rubl402 import cli
+
+    seen = {}
+
+    def build(settings, **kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(rubl402.app, "build_app", build)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: None)
+    assert main(["serve"]) == 0
+    return seen
+
+
+def test_serve_marks_receipts_as_real_money(tmp_path, monkeypatch):
+    from helpers import make_settings
+
+    assert _served_with(monkeypatch, make_settings(tmp_path))["livemode"] is True
+
+
+def test_serve_with_prodamus_demo_mode_is_not_real_money(tmp_path, monkeypatch):
+    from helpers import make_settings
+
+    settings = make_settings(
+        tmp_path, payment_provider="prodamus", prodamus_demo_mode=True
+    )
+    assert _served_with(monkeypatch, settings)["livemode"] is False
+    settings = make_settings(tmp_path, payment_provider="prodamus")
+    assert _served_with(monkeypatch, settings)["livemode"] is True
+
+
+def test_demo_mode_of_an_unused_provider_does_not_hide_real_money(
+    tmp_path, monkeypatch
+):
+    """Флаг Продамуса при приёме через ЮKassa ничего не меняет: деньги настоящие."""
+    from helpers import make_settings
+
+    settings = make_settings(tmp_path, prodamus_demo_mode=True)
+    assert _served_with(monkeypatch, settings)["livemode"] is True
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("RECEIPT_ANCHOR_URLS", "https://10.0.0.5"),
+        ("RECEIPT_ANCHOR_URLS", "http://a.test"),
+        ("RECEIPT_ANCHOR_URLS", "https://a.test:99999"),
+        ("RECEIPT_ANCHOR_INTERVAL_SECONDS", "0.001"),
+        ("RECEIPT_ANCHOR_INTERVAL_SECONDS", "1e308"),
+    ],
+)
+def test_saas_does_not_start_with_bad_anchor_settings(
+    tmp_path, monkeypatch, capsys, name, value
+):
+    import uvicorn
+
+    from rubl402 import cli
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    monkeypatch.setenv("SAAS_SECRET_KEY", "Zk3+" + "q7Xw9Lp2Rt5Yv8Bn" * 2)
+    monkeypatch.setenv(name, value)
+    assert main(["saas", "--data-dir", str(tmp_path / "d")]) == cli.EXIT_FAIL
+    assert name in capsys.readouterr().err
+    assert started == [] and not (tmp_path / "d").exists()
+
+
+async def test_saas_passes_the_anchor_interval_to_seller_gateways(
+    tmp_path, monkeypatch
+):
+    import uvicorn
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    monkeypatch.setenv("SAAS_SECRET_KEY", "Zk3+" + "q7Xw9Lp2Rt5Yv8Bn" * 2)
+    monkeypatch.setenv("RECEIPT_ANCHOR_URLS", "https://a.example")
+    monkeypatch.setenv("RECEIPT_ANCHOR_INTERVAL_SECONDS", "3600")
+    assert main(["saas", "--data-dir", str(tmp_path / "d")]) == 0
+    (app,) = started
+    async with app.lifespan():
+        # без проброса продавцы заверялись бы раз в сутки при любой настройке
+        assert app.registry._anchor_interval == 3600.0
+        assert app.registry._anchor_urls == "https://a.example"
+
+
+@pytest.mark.parametrize("weak", ["k" * 40, " " * 40, "abcdefg" * 6])
+def test_saas_refuses_a_guessable_secret(tmp_path, monkeypatch, capsys, weak):
+    """Секрет сервиса — он же секрет квитанций всех продавцов."""
+    import uvicorn
+
+    from rubl402 import cli
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    monkeypatch.setenv("SAAS_SECRET_KEY", weak)
+    assert main(["saas", "--data-dir", str(tmp_path / "d")]) == cli.EXIT_FAIL
+    assert "SAAS_SECRET_KEY" in capsys.readouterr().err
+    assert started == [] and not (tmp_path / "d").exists()
+
+
+def test_saas_passes_anchor_addresses_to_the_service(tmp_path, monkeypatch):
+    import uvicorn
+
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: started.append(app))
+    monkeypatch.setenv("SAAS_SECRET_KEY", "Zk3+" + "q7Xw9Lp2Rt5Yv8Bn" * 2)
+    monkeypatch.setenv("RECEIPT_ANCHOR_URLS", "https://a.test")
+    assert main(["saas", "--data-dir", str(tmp_path / "d")]) == 0
+    assert started[0]._anchor_urls == "https://a.test"

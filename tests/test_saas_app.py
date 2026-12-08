@@ -846,3 +846,77 @@ async def test_saved_server_token_goes_only_to_the_address_it_was_saved_for(tmp_
             "new-tok-1",
             "new-tok-1",
         )
+
+
+async def test_cabinet_checks_signatures_outside_the_event_loop(
+    tmp_path, seller_base, monkeypatch
+):
+    import asyncio
+    import threading
+    import time
+
+    from rubl402.saas import web
+
+    real = web.panel_payload
+    seen = {"threads": set(), "slow": False}
+
+    def slow(*args, **kwargs):
+        seen["threads"].add(threading.current_thread())
+        if seen["slow"]:
+            time.sleep(0.6)  # как холодная проверка двадцати квитанций
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(web, "panel_payload", slow)
+    async with running(tmp_path, seller_base) as (_app, site):
+        a, other = site("198.51.100.1"), site("198.51.100.2")
+        await a.signup("a@example.com")
+        await a.connect(seller_base)
+        seen["slow"] = True
+
+        async def waited():
+            await asyncio.sleep(0.1)  # кабинет уже ушёл считать
+            started = time.monotonic()
+            assert (await other.http.get("/login")).status_code == 200
+            return time.monotonic() - started
+
+        page, wait = await asyncio.gather(a.cabinet(), waited())
+        assert 'id="receipts-count"' in page
+        # чужой продавец не ждёт, пока считаются подписи этого кабинета
+        assert wait < 0.4, wait
+        assert threading.main_thread() not in seen["threads"] - {None}
+
+
+async def test_cabinet_shows_the_gateway_tag_that_is_in_receipts(tmp_path, seller_base):
+    from rubl402 import receipts
+
+    async with running(tmp_path, seller_base) as (_app, site):
+        a, b = site("198.51.100.1"), site("198.51.100.2")
+        await a.signup("a@example.com")
+        await b.signup("b@example.com")
+        page_a = await a.connect(seller_base, name="Лавка А")
+        page_b = await b.connect(seller_base, name="Лавка Б")
+        label = r"Метка вашего шлюза в квитанциях: <code>([A-Za-z0-9]+)</code>"
+        tag_a = re.search(label, page_a).group(1)
+        tag_b = re.search(label, page_b).group(1)
+        assert tag_a != tag_b
+        slug = slug_of(page_a)
+        issued = await a.post("/cabinet/keys/new", {"csrf": csrf_of(page_a)})
+        key = re.search(r'id="new-key">(r402_[^<]+)<', issued.text).group(1)
+        async with a.buyer(slug, key) as session:
+            await session.call_tool("r402_topup", {"request": "оплатить вызовы"})
+        page = await a.cabinet()
+        row = re.search(r'name="payment" value="(\d+)"', page).group(1)
+        await a.post("/cabinet/pay", {"csrf": csrf_of(page), "payment": row})
+        async with a.buyer(slug, key) as session:
+            result = await session.call_tool("company_check", {"inn": "7707083893"})
+        assert result.meta[receipts.META_KEY]["body"]["gateway"] == tag_a
+
+
+def test_gateway_tag_is_escaped_in_the_receipts_block():
+    from rubl402.saas import pages
+
+    empty = {"count": 0, "items": [], "anchor": None}
+    html = pages._receipts_part(empty, '<img src=x onerror="1">')
+    assert "<img" not in html and "&lt;img" in html
+    assert "Метка вашего шлюза" in html
+    assert "Метка вашего шлюза" not in pages._receipts_part(empty, "")

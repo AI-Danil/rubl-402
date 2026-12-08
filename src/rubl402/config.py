@@ -71,6 +71,49 @@ def _parse_interval(name: str, raw: str) -> float:
     return value
 
 
+# Заверение чаще раза в минуту — это поток запросов к чужому календарю, а
+# интервал больше месяца (или 1e308, на котором падает timedelta) означает, что
+# заверения нет вовсе, хотя в настройках оно включено.
+ANCHOR_INTERVAL_MIN_S = 60.0
+ANCHOR_INTERVAL_MAX_S = 30 * 86400.0
+
+
+def parse_anchor_interval(name: str, raw: str) -> float:
+    message = (
+        f"{name}: ожидается число секунд от {ANCHOR_INTERVAL_MIN_S:.0f} "
+        f"до {ANCHOR_INTERVAL_MAX_S:.0f} (30 суток)"
+    )
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(message) from None
+    # not (a <= x <= b), а не x < a or x > b: NaN не проходит ни одно сравнение
+    if not ANCHOR_INTERVAL_MIN_S <= value <= ANCHOR_INTERVAL_MAX_S:
+        raise ValueError(message)
+    return value
+
+
+RECEIPT_SECRET_MIN = 32
+RECEIPT_SECRET_MIN_DISTINCT = 8
+
+
+def check_receipt_secret(name: str, raw: str | None) -> str:
+    """Секрет квитанций как есть либо ValueError.
+
+    Длина считается без пробелов по краям, и разных знаков должно быть не меньше
+    восьми: строку из 32 пробелов или одной буквы подбирают сразу, а с ней —
+    все три ключа подписи. Сам секрет не обрезается: от его байт зависят ключи.
+    """
+    core = (raw or "").strip()
+    if len(core) < RECEIPT_SECRET_MIN or len(set(core)) < RECEIPT_SECRET_MIN_DISTINCT:
+        raise ValueError(
+            f"{name}: нужен случайный секрет не короче {RECEIPT_SECRET_MIN} знаков, "
+            f"в нём не меньше {RECEIPT_SECRET_MIN_DISTINCT} разных "
+            "(например, `openssl rand -base64 48`)"
+        )
+    return raw  # type: ignore[return-value]
+
+
 def _parse_positive_int(name: str, raw: str) -> int:
     if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) < 1:
         raise ValueError(f"{name}: ожидается целое число больше нуля")
@@ -114,8 +157,20 @@ def load_settings() -> Settings:
                     f"{name}: ожидается JSON-объект с дополнительными полями"
                 )
             values[f.name] = body
-        elif f.name in ("audit_interval_seconds", "receipt_anchor_interval_seconds"):
+        elif f.name == "audit_interval_seconds":
             values[f.name] = _parse_interval(name, raw)
+        elif f.name == "receipt_anchor_interval_seconds":
+            values[f.name] = parse_anchor_interval(name, raw)
+        elif f.name == "receipt_secret_key":
+            values[f.name] = check_receipt_secret(name, raw)
+        elif f.name == "receipt_anchor_urls":
+            # Разбор здесь, а не при сборке шлюза: в режиме сервиса шлюз продавца
+            # собирается при первом обращении, и неверный адрес ронял бы его там.
+            # Импорт внутри: anchor тянет сетевые библиотеки, настройкам они не нужны.
+            from rubl402.anchor import parse_urls
+
+            parse_urls(name, raw)
+            values[f.name] = raw
         elif f.name in (
             "calls_per_minute_per_address",
             "max_concurrent_free_per_address",

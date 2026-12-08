@@ -1,5 +1,7 @@
 import re
 import sqlite3
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,6 +16,7 @@ from rubl402.ledger import (
     RefundOutcome,
     split_notice,
 )
+from rubl402.receipts import body_hash
 
 
 def funded(ledger, acc, amount=10000, pid="p1"):
@@ -683,3 +686,163 @@ def test_payment_exposes_credited_at(ledger, acc):
     assert ledger.payment("p-at").credited_at is None
     ledger.credit_payment("p-at", 10000)
     assert ledger.payment("p-at").credited_at is not None
+
+
+# --- квитанции: выдача без долгой транзакции ---------------------------------
+
+
+def _closed_charge(ledger, acc, amount=500):
+    entry = ledger.charge(acc, amount, "search")
+    assert ledger.close_charge(entry) is True
+    return entry
+
+
+def _unsigned(entry, calls=None):
+    """Сборщик квитанции без подписи: журналу нужно только тело."""
+
+    def build(seq, prev):
+        if calls is not None:
+            calls.append((entry, seq, prev))
+        return {"body": {"seq": seq, "prev": prev, "entry": entry}}
+
+    return build
+
+
+def _assert_chain_whole(chain):
+    prev = ""
+    for number, receipt in enumerate(chain, start=1):
+        assert (receipt["body"]["seq"], receipt["body"]["prev"]) == (number, prev)
+        prev = body_hash(receipt["body"])
+
+
+def test_receipt_is_built_outside_the_write_transaction(tmp_path):
+    """Пока идёт подпись, второе соединение пишет в базу, а не ждёт замка."""
+    path = str(tmp_path / "gw.db")
+    ledger, other = Ledger(path), Ledger(path)
+    acc = ledger.create_account("h")
+    funded(ledger, acc)
+    entry = _closed_charge(ledger, acc)
+    charged = []
+
+    def build(seq, prev):
+        charged.append(other.charge(acc, 500, "search"))
+        return {"body": {"seq": seq, "prev": prev}}
+
+    receipt = ledger.add_receipt(entry, build)
+    assert receipt["body"]["seq"] == 1 and len(charged) == 1
+    assert ledger.balance(acc) == 10000 - 500 * 2
+    ledger.close()
+    other.close()
+
+
+def test_receipt_is_rebuilt_when_the_head_moved_during_signing(ledger, acc):
+    """Пока подписывалась одна квитанция, выдана другая: первая обязана встать
+    после неё с новой ссылкой, а не вторым номером 1."""
+    funded(ledger, acc)
+    slow, fast = _closed_charge(ledger, acc), _closed_charge(ledger, acc)
+    calls = []
+
+    def build(seq, prev):
+        if not calls:
+            ledger.add_receipt(fast, _unsigned(fast))
+        calls.append((seq, prev))
+        return {"body": {"seq": seq, "prev": prev, "entry": slow}}
+
+    receipt = ledger.add_receipt(slow, build)
+    chain = ledger.receipts()
+    assert [r["body"]["entry"] for r in chain] == [fast, slow]
+    assert receipt == chain[1] and calls == [(1, ""), (2, body_hash(chain[0]["body"]))]
+    _assert_chain_whole(chain)
+
+
+def test_same_charge_from_two_threads_gets_one_receipt(ledger, acc):
+    funded(ledger, acc)
+    entry = _closed_charge(ledger, acc)
+
+    def build(seq, prev):
+        time.sleep(0.02)
+        return {"body": {"seq": seq, "prev": prev, "by": threading.get_ident()}}
+
+    first, second = run_in_two_threads(lambda _i: ledger.add_receipt(entry, build))
+    assert first == second == ledger.receipt(entry)
+    assert len(ledger.receipts()) == 1
+
+
+def test_two_connections_in_two_threads_keep_one_chain(tmp_path):
+    """Замок у каждого соединения свой: сплошную нумерацию держит сама вставка."""
+    path = str(tmp_path / "gw.db")
+    ledgers = [Ledger(path), Ledger(path)]
+    acc = ledgers[0].create_account("h")
+    funded(ledgers[0], acc)
+    entries = [[_closed_charge(ledgers[0], acc) for _ in range(6)] for _ in range(2)]
+
+    def slow(entry):
+        def build(seq, prev):
+            time.sleep(0.005)
+            return {"body": {"seq": seq, "prev": prev, "entry": entry}}
+
+        return build
+
+    def issue(i):
+        return [ledgers[i].add_receipt(e, slow(e)) for e in entries[i]]
+
+    issued = run_in_two_threads(issue)
+    chain = ledgers[0].receipts()
+    assert len(chain) == 12
+    _assert_chain_whole(chain)
+    assert sorted(r["body"]["entry"] for r in chain) == sorted(entries[0] + entries[1])
+    assert all(r in chain for r in issued[0] + issued[1])
+    for led in ledgers:
+        led.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        lambda seq, prev: {"seq": seq + 1, "prev": prev},
+        lambda seq, prev: {"seq": seq, "prev": "чужая"},
+        lambda seq, prev: {"prev": prev},
+    ],
+)
+def test_receipt_with_wrong_place_in_chain_is_not_stored(ledger, acc, body):
+    """Сборщик вернул не то место в цепочке: писать такое нельзя, повторять
+    бессмысленно."""
+    funded(ledger, acc)
+    entry = _closed_charge(ledger, acc)
+    with pytest.raises(ValueError, match="квитанци"):
+        ledger.add_receipt(entry, lambda seq, prev: {"body": body(seq, prev)})
+    assert ledger.receipts() == [] and ledger.receipt(entry) is None
+
+
+def test_failed_build_leaves_no_receipt_and_no_open_transaction(ledger, acc):
+    funded(ledger, acc)
+    entry = _closed_charge(ledger, acc)
+
+    def broken(seq, prev):
+        raise RuntimeError("ключ недоступен")
+
+    with pytest.raises(RuntimeError):
+        ledger.add_receipt(entry, broken)
+    assert ledger.receipts() == [] and ledger.balance(acc) == 10000 - 500
+    assert ledger.add_receipt(entry, _unsigned(entry))["body"]["seq"] == 1
+
+
+def test_head_hash_comes_from_the_body_not_from_the_column(ledger, acc):
+    """Колонку hash поправили в обход шлюза: наружу на заверение и в следующую
+    квитанцию должен уйти хэш того тела, что лежит в журнале."""
+    funded(ledger, acc)
+    entry = _closed_charge(ledger, acc)
+    first = ledger.add_receipt(entry, _unsigned(entry))
+    honest = body_hash(first["body"])
+    assert ledger.receipt_head() == (1, honest)
+    ledger._db.execute("DROP TRIGGER receipts_no_update")
+    ledger._db.execute("UPDATE receipts SET hash = ? WHERE seq = 1", ("f" * 64,))
+    assert ledger.receipt_head() == (1, honest)
+    entry = _closed_charge(ledger, acc)
+    second = ledger.add_receipt(entry, _unsigned(entry))
+    assert second["body"]["prev"] == honest
+    assert ledger.receipt_head() == (2, body_hash(second["body"]))
+
+
+def test_empty_journal_has_no_head(ledger):
+    assert ledger.receipt_head() is None

@@ -432,3 +432,180 @@ async def test_demo_script_draws_receipts_and_both_check_buttons():
     for mark in ('id="receipts"', 'id="no-receipts"', 'id="receipts-anchor"'):
         assert mark in page
     assert "/demo/receipt/check" in script and "Подменить сумму" in script
+
+
+def at(host, address):
+    """Клиент с другим адресом: пределы стенда считаются по адресу."""
+    return httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=host, client=(address, 5000)),
+        base_url="http://localhost:8000",
+    )
+
+
+def count_verifications(monkeypatch, host):
+    """Считает реальные проверки подписей и наибольшее число одновременных.
+    Любой номер квитанции отдаёт одну и ту же настоящую квитанцию: так можно
+    просить много разных проверок, не оплачивая десятки прогонов."""
+    import threading
+
+    stat = {"calls": 0, "now": 0, "peak": 0}
+    lock = threading.Lock()
+    real = demo_stand.verify_detail
+    receipt = host.stack.ledger.receipt_by_seq(1)
+
+    def counted(*args):
+        with lock:
+            stat["calls"] += 1
+            stat["now"] += 1
+            stat["peak"] = max(stat["peak"], stat["now"])
+        try:
+            return real(*args)
+        finally:
+            with lock:
+                stat["now"] -= 1
+
+    monkeypatch.setattr(demo_stand, "verify_detail", counted)
+    monkeypatch.setattr(
+        host.stack.ledger, "receipt_by_seq", lambda seq: json_copy(receipt)
+    )
+    return stat
+
+
+def json_copy(value):
+    import json
+
+    return json.loads(json.dumps(value))
+
+
+async def timed_data(host):
+    import time
+
+    async with at(host, "10.9.9.9") as other:
+        started = time.monotonic()
+        response = await other.get("/demo/data.json")
+        assert response.status_code == 200
+        return time.monotonic() - started
+
+
+async def test_receipt_check_burst_from_one_address_is_bounded(monkeypatch):
+    import asyncio
+
+    async with stand() as (host, client):
+        await paid_receipt(client)
+        stat = count_verifications(monkeypatch, host)
+        results = await asyncio.gather(
+            *(
+                client.post("/demo/receipt/check", json={"seq": n + 1, "tamper": False})
+                for n in range(40)
+            ),
+            timed_data(host),
+        )
+        *checks, waited = results
+        codes = [r.status_code for r in checks]
+        assert set(codes) <= {200, 429}
+        assert codes.count(200) >= 1
+        # человеку хватает 10 в минуту; остальное отклонено, а не посчитано
+        assert stat["calls"] <= 10 and stat["peak"] <= 2
+        refused = next(r for r in checks if r.status_code == 429)
+        assert "подождите" in refused.json()["error"]
+        assert waited < 1.5, waited
+
+
+async def test_receipt_check_burst_from_many_addresses_is_bounded(monkeypatch):
+    import asyncio
+
+    async with stand() as (host, client):
+        await paid_receipt(client)
+        stat = count_verifications(monkeypatch, host)
+
+        async def one(n):
+            async with at(host, f"10.2.0.{n}") as c:
+                return await c.post(
+                    "/demo/receipt/check", json={"seq": n + 1, "tamper": False}
+                )
+
+        results = await asyncio.gather(*(one(n) for n in range(40)), timed_data(host))
+        *checks, waited = results
+        codes = [r.status_code for r in checks]
+        assert set(codes) <= {200, 429} and 429 in codes
+        # 40 разных адресов не обходят предел всего стенда
+        assert stat["peak"] <= 2 and stat["calls"] < 40
+        assert waited < 1.5, waited
+
+
+async def test_repeated_receipt_check_is_not_recomputed(monkeypatch):
+    async with stand() as (host, client):
+        (item,) = (await paid_receipt(client))["items"]
+        stat = count_verifications(monkeypatch, host)
+        first = await client.post(
+            "/demo/receipt/check", json={"seq": 1, "tamper": False}
+        )
+        again = await client.post(
+            "/demo/receipt/check", json={"seq": 1, "tamper": False}
+        )
+        assert first.json() == again.json() and stat["calls"] == 1
+        forged = await client.post(
+            "/demo/receipt/check", json={"seq": 1, "tamper": True}
+        )
+        assert forged.json()["ok"] is False and stat["calls"] == 2
+        assert item["seq"] == 1
+
+
+async def test_receipt_cache_is_bounded_and_dropped_by_reset(monkeypatch):
+    monkeypatch.setattr(demo_stand, "CHECK_CACHE_MAX", 3)
+    async with stand(check_limit=50) as (host, client):
+        await paid_receipt(client)
+        count_verifications(monkeypatch, host)
+        for n in range(1, 8):
+            response = await client.post(
+                "/demo/receipt/check", json={"seq": n, "tamper": False}
+            )
+            assert response.status_code == 200
+        assert len(host._check_cache) == 3
+        assert (await client.post("/demo/reset", json={})).status_code == 200
+        assert len(host._check_cache) == 0
+
+
+@pytest.mark.parametrize("value", [0, -1])
+async def test_receipt_check_limits_reject_zero_and_negative(value):
+    with pytest.raises(ValueError):
+        DemoStand(check_limit=value)
+    with pytest.raises(ValueError):
+        DemoStand(check_parallel=value)
+
+
+async def test_rejected_posts_do_not_spend_the_page_limit():
+    async with stand(run_limit=2, data_limit=3, reset_limit=1) as (_, client):
+        evil = {"Origin": "https://evil.test"}
+        for _ in range(10):
+            for path in (
+                "/demo/run",
+                "/demo/pay",
+                "/demo/receipt/check",
+                "/demo/reset",
+            ):
+                assert (
+                    await client.post(path, json={}, headers=evil)
+                ).status_code == 403
+                assert (await client.post(path, content=b"{}")).status_code == 415
+        # обычная страница того же адреса по-прежнему работает
+        assert (await data(client))["panel"]
+        assert (
+            await client.post("/demo/run", json={"scenario": "нет"})
+        ).status_code == 400
+        assert (await client.post("/demo/reset", json={})).status_code == 200
+
+
+async def test_stand_answers_receipt_keys_with_the_keys_that_verify():
+    from rubl402.receipts import KEYS_PATH, verify_detail
+
+    async with stand() as (host, client):
+        await paid_receipt(client)
+        response = await client.get(KEYS_PATH)
+        assert response.status_code == 200
+        keys = response.json()
+        assert keys == host._receipt_keys
+        receipt = host.stack.ledger.receipt_by_seq(1)
+        assert set(verify_detail(receipt, keys).values()) == {True}
+        # отвечает внутренний шлюз: своего маршрута у стенда нет
+        assert all(getattr(r, "path", "") != KEYS_PATH for r in host._routes.routes)

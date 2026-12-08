@@ -377,12 +377,12 @@ def _summary_block(view: dict) -> str:
         out.append("</ul>")
     else:
         out.append('<p class="note">Событий пока нет.</p>')
-    out.append(_receipts_part(view.get("receipts")))
+    out.append(_receipts_part(view.get("receipts"), view.get("gateway_tag", "")))
     out.append("</section>")
     return "".join(out)
 
 
-def _receipts_part(receipts: dict | None) -> str:
+def _receipts_part(receipts: dict | None, gateway_tag: str = "") -> str:
     if not receipts:
         return ""
     out = [
@@ -394,6 +394,12 @@ def _receipts_part(receipts: dict | None) -> str:
             f'Открытые ключи для проверки: <a href="{esc(KEYS_PATH)}">{esc(KEYS_PATH)}</a>.</p>'
         ),
     ]
+    if gateway_tag:
+        # в теле квитанции продавца отличает только эта метка: по ней продавец и
+        # покупатель сверяют, что квитанция выдана именно этим шлюзом
+        out.append(
+            f'<p class="note">Метка вашего шлюза в квитанциях: <code>{esc(gateway_tag)}</code></p>'
+        )
     if receipts["items"]:
         out.append(
             '<table id="receipts"><thead><tr><th>№</th><th>Инструмент</th>'

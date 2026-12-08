@@ -214,3 +214,85 @@ async def test_busy_gateway_is_not_evicted(db, tmp_path):
             pass
         assert registry.active() == 1
         await registry.close()
+
+
+# --- квитанции и заверение в режиме сервиса ---------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _no_anchor_env(monkeypatch):
+    monkeypatch.delenv("RECEIPT_ANCHOR_INTERVAL_SECONDS", raising=False)
+
+
+@pytest.mark.parametrize(
+    "urls", ["http://a.test", "https://10.0.0.5", "https://localhost", "мусор"]
+)
+def test_bad_calendar_address_stops_the_service_not_the_sellers(db, tmp_path, urls):
+    """Адрес разбирается при создании реестра, а не при сборке шлюза продавца."""
+    with pytest.raises(ValueError, match="RECEIPT_ANCHOR_URLS"):
+        make_registry(
+            db, tmp_path, "http://127.0.0.1:1", receipt_secret=SECRET, anchor_urls=urls
+        )
+
+
+@pytest.mark.parametrize("interval", [0, -1, 0.001, 59, 1e308, float("nan")])
+def test_bad_anchor_interval_stops_the_service(db, tmp_path, interval):
+    with pytest.raises(ValueError, match="RECEIPT_ANCHOR_INTERVAL_SECONDS"):
+        make_registry(db, tmp_path, "http://127.0.0.1:1", anchor_interval=interval)
+
+
+@pytest.mark.parametrize("source", ["argument", "default"])
+async def test_anchor_settings_reach_the_seller_gateway(
+    db, tmp_path, monkeypatch, source
+):
+    extra, expected = {}, 86400.0
+    if source == "argument":
+        extra, expected = {"anchor_interval": 7200.0}, 7200.0
+    async with serve_app(seller_app()) as base:
+        registry = make_registry(
+            db,
+            tmp_path,
+            base,
+            receipt_secret=SECRET,
+            anchor_urls="https://a.test",
+            **extra,
+        )
+        seller = add_seller(db, registry, base, 1)
+        async with registry.acquire(seller) as entry:
+            assert entry.settings.receipt_anchor_urls == "https://a.test"
+            assert entry.settings.receipt_anchor_interval_seconds == expected
+        await registry.close()
+
+
+async def _paid_receipt(entry):
+    from helpers import register_payment
+
+    from rubl402.receipts import META_KEY
+
+    ledger = entry.ledger
+    account = ledger.create_account("h")
+    register_payment(ledger, account, "pay-1", 10000, "https://pay.test/1")
+    assert ledger.credit_payment("pay-1", 10000) is True
+    out = await entry.app.state.gateway.call(
+        account, "company_check", {"inn": "7707083893"}
+    )
+    assert not out.is_error
+    return out.meta[META_KEY]
+
+
+@pytest.mark.parametrize("mode,live", [("test", False), ("yookassa", True)])
+async def test_receipt_of_a_test_seller_is_not_live(db, tmp_path, mode, live):
+    """Тестовый режим продавца — деньги ненастоящие, и квитанция говорит об этом
+    под подписью; у боевого продавца она боевая."""
+    from rubl402 import receipts
+    from rubl402.receipts import ReceiptSigner
+
+    async with serve_app(seller_app()) as base:
+        registry = make_registry(db, tmp_path, base, receipt_secret=SECRET)
+        seller = add_seller(db, registry, base, 1, mode=mode)
+        async with registry.acquire(seller) as entry:
+            receipt = await _paid_receipt(entry)
+        await registry.close()
+    assert receipt["body"]["livemode"] is live
+    assert receipt["body"]["amount_kopecks"] == SELLER_PRICES["company_check"]
+    assert receipts.verify(receipt, ReceiptSigner(SECRET).public_keys()) is True

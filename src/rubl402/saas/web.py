@@ -130,9 +130,11 @@ class SaasApp:
         login_limit: int = 10,
         prodamus_transport=None,
         anchor_urls: str = "",
+        anchor_interval: float | None = None,
     ) -> None:
         self._prodamus_transport = prodamus_transport
         self._anchor_urls = anchor_urls
+        self._anchor_interval = anchor_interval
         self._box = TokenBox(secret)  # короткий секрет отклоняется здесь
         # ключ квитанций один на сервис; от ключа шифрования токенов он независим:
         # у вывода ключей разные метки
@@ -200,6 +202,7 @@ class SaasApp:
             prodamus_transport=self._prodamus_transport,
             receipt_secret=self._receipt_secret,
             anchor_urls=self._anchor_urls,
+            anchor_interval=self._anchor_interval,
         )
         try:
             yield
@@ -484,7 +487,13 @@ class SaasApp:
             async with registry.acquire(session.seller_id) as entry:
                 ledger = entry.ledger
                 safe = panel_safe_text(entry.settings)
-                payload = panel_payload(ledger, self._wall, safe, self._receipt_keys)
+                # Перепроверка подписей двадцати квитанций — до 0,8 с процессора.
+                # Журнал открыт с check_same_thread=False и закрыт своим замком,
+                # поэтому читать его из потока безопасно; цикл событий остаётся
+                # свободным для остальных продавцов. Метка шлюза читается тут же.
+                payload, tag = await asyncio.to_thread(
+                    self._receipts_view, ledger, safe
+                )
                 pending = []
                 keys = []
                 for account in ledger.accounts()[:200]:
@@ -523,6 +532,7 @@ class SaasApp:
                     ],
                     events=payload["events"][:10],
                     receipts=payload["receipts"],
+                    gateway_tag=tag,
                     revenue_today=payload["revenue_today"],
                     revenue_total=ledger.revenue(datetime(2000, 1, 1, tzinfo=UTC)),
                 )
@@ -532,6 +542,11 @@ class SaasApp:
             _log.exception("шлюз продавца не собрался")
             view["error"] = view["error"] or "no_gateway"
         return view
+
+    def _receipts_view(self, ledger, safe):
+        """Тяжёлая часть кабинета; вызывается только из потока, не из цикла."""
+        payload = panel_payload(ledger, self._wall, safe, self._receipt_keys)
+        return payload, ledger.gateway_tag()
 
     async def _render(self, session, status: int = 200, **kwargs) -> Response:
         return self._page(pages.cabinet(await self._view(session, **kwargs)), status)
