@@ -227,6 +227,14 @@ async def test_link_follows_the_prodamus_rules(env):
     assert env.ledger.payment(order_id).amount == PACKAGE.amount
 
 
+async def test_link_carries_sys_so_that_the_notify_address_counts(env):
+    # Справка Продамуса: urlNotification учитывается, только если передан sys;
+    # для самописных систем значение пустое. Без поля уведомление не придёт,
+    # и оплаченный счёт останется незачисленным.
+    await env.invoice()
+    assert env.fake.requests[0]["sys"] == ""
+
+
 async def test_order_ids_are_not_guessable(env):
     ids = set()
     for n in range(5):

@@ -499,6 +499,10 @@ class ProdamusPayments:
         data = {
             "order_id": order_id,
             "do": "link",
+            # Без sys Продамус не учитывает urlNotification: уведомление не
+            # придёт, оплата не зачислится. Пусто — значение справки для
+            # самописных систем; свой код интеграции выдаёт их поддержка.
+            "sys": "",
             "products": [
                 {"name": self._name, "price": to_value(amount), "quantity": "1"}
             ],

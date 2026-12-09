@@ -118,7 +118,8 @@ async def test_next_calendar_is_tried_and_bad_answers_are_refused(ledger, paid):
     assert await anchor_once(ledger, both, NOW, DAY) == 1
     assert ledger.last_anchor()["calendar"] == "b.test"
     paid()
-    later = NOW + 2 * DAY
+    # время записи заверения журнал берёт с настоящих часов, не из NOW
+    later = datetime.now(UTC) + 2 * DAY
     for bad in (
         Calendar(status=500),
         Calendar(body=b""),
