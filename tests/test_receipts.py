@@ -560,6 +560,20 @@ async def test_receipt_is_not_live_unless_the_gateway_is_told_so(
     assert receipts.verify(quiet, keys) is False
 
 
+async def test_receipt_stops_being_live_once_test_money_is_credited(
+    ledger, prices, upstream, stub_cashier, signer, acc_with_10000
+):
+    """Шлюз запущен как боевой, но ЮKassa прислала платёж тестового магазина:
+    с этой минуты на счетах не только настоящие деньги, и «боевой» в квитанции
+    было бы неправдой."""
+    gw = Gateway(ledger, prices, upstream, stub_cashier, receipts=signer, livemode=True)
+    before = receipt_of(await gw.call(acc_with_10000, "search", {}))
+    assert ledger.note_once("test_payment", "seen") is True
+    after = receipt_of(await gw.call(acc_with_10000, "search", {}))
+    assert before["body"]["livemode"] is True and after["body"]["livemode"] is False
+    assert receipts.verify(after, signer.public_keys()) is True
+
+
 @pytest.mark.parametrize("value", ["false", "true", 1, 0, None])
 def test_livemode_must_be_a_real_boolean(
     ledger, prices, upstream, stub_cashier, signer, value
@@ -714,9 +728,20 @@ def journal(tmp_path, monkeypatch, signer):
         ledger.close()
 
 
+# годная ожидающая отметка: эти тесты сверяют хэш с журналом, а не разбор
+# отметки (негодные отметки — в test_anchor_upgrade.py)
+_URI = b"https://a.test"
+_PENDING_PROOF = (
+    b"\x08\x00"
+    + bytes.fromhex("83dfe30d2ef90c8e")
+    + bytes([len(_URI) + 1, len(_URI)])
+    + _URI
+)
+
+
 def _anchor_head(ledger):
     seq, digest = ledger.receipt_head()
-    ledger.add_anchor(seq, digest, "a.test", b"proof")
+    ledger.add_anchor(seq, digest, "a.test", _PENDING_PROOF)
     return seq
 
 
@@ -745,7 +770,8 @@ def test_check_passes_on_an_anchored_whole_journal(journal, signer, capsys):
     ledger.close()
     assert _check(path) == 0
     out = capsys.readouterr().out
-    assert "Квитанций: 3" in out and "Заверений: 1" in out
+    assert "Квитанций: 3" in out and "Заверений: 1, годных: 1" in out
+    assert "не является отметкой" not in out
 
 
 def test_check_catches_a_tail_cut_off_after_anchoring(journal, signer, capsys):
@@ -1142,3 +1168,30 @@ def test_verify_receipt_takes_keys_only_over_plain_https(
     )
     assert _verify(write(receipt), "--keys", address) == cli.EXIT_FAIL
     assert seen == []
+
+
+def test_check_receipts_warns_about_a_weak_secret(journal, signer, capsys):
+    """Журнал, подписанный слабым секретом, проверяется, но молчать о слабости
+    нельзя: подобрав секрет, квитанции подделает кто угодно."""
+    path, ledger, acc = journal
+    _issue_full(ledger, signer, _charge(ledger, acc))
+    ledger.close()
+    assert _check(path) == 0
+    assert "секрет квитанций слабый" in capsys.readouterr().out
+
+
+def test_check_receipts_is_quiet_about_a_strong_secret(tmp_path, monkeypatch, capsys):
+    from rubl402.ledger import Ledger
+    from rubl402.receipts import ReceiptSigner
+
+    strong = "strong test secret, not a real one 12345"
+    path = str(tmp_path / "gw.db")
+    ledger = Ledger(path)
+    acc = ledger.create_account("h")
+    register_payment(ledger, acc, "pay-1", 10000, "https://pay/1")
+    assert ledger.credit_payment("pay-1", 10000) is True
+    _issue_full(ledger, ReceiptSigner(strong), _charge(ledger, acc))
+    ledger.close()
+    monkeypatch.setenv("RECEIPT_SECRET_KEY", strong)
+    assert _check(path) == 0
+    assert "слабый" not in capsys.readouterr().out

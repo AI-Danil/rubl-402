@@ -1,7 +1,6 @@
 """Настройки из переменных окружения. Секреты не попадают в repr."""
 
 import json
-import math
 import os
 import re
 from dataclasses import dataclass, field, fields
@@ -61,13 +60,20 @@ def _parse_headers(name: str, raw: str) -> dict[str, str]:
     return data
 
 
+# Сверка реже раза в сутки (или 1e308) — это выключенная сверка при включённой
+# настройке: оплаченный, но не зачисленный платёж никто не заметит.
+AUDIT_INTERVAL_MAX_S = 86400.0
+
+
 def _parse_interval(name: str, raw: str) -> float:
+    message = f"{name}: ожидается число секунд больше нуля и не больше суток"
     try:
         value = float(raw)
     except ValueError:
-        raise ValueError(f"{name}: ожидается число больше нуля") from None
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name}: ожидается число больше нуля")
+        raise ValueError(message) from None
+    # not (0 < x <= max): NaN не проходит ни одно сравнение
+    if not 0 < value <= AUDIT_INTERVAL_MAX_S:
+        raise ValueError(message)
     return value
 
 

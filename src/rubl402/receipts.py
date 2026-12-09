@@ -58,6 +58,17 @@ def _gost():
     return gostcrypto.gostsignature.new(gostcrypto.gostsignature.MODE_256, _GOST_CURVE)
 
 
+def _as_number(streebog: bytearray) -> bytearray:
+    """Хэш в том виде, в каком его ждёт gostcrypto.
+
+    Стандарт (и вслед за ним КриптоПро и gost-engine) читает байты «Стрибога» как
+    число с младшего байта, а gostcrypto — со старшего. Без разворота подпись
+    сходилась бы только сама с собой: ни одно другое средство её бы не приняло.
+    Сверено запуском с gost-engine, тесты — в tests/test_gost_interop.py.
+    """
+    return bytearray(reversed(streebog))
+
+
 def _streebog(message: bytes) -> bytearray:
     """ГОСТ 34.10 подписывает только хэш «Стрибог» (ГОСТ 34.11-2012)."""
     return bytearray(gostcrypto.gosthash.new("streebog256", data=message).digest())
@@ -177,7 +188,7 @@ class ReceiptSigner:
             hmac.new(bytes(self._gost), bytes(streebog), hashlib.sha256).digest()
         )
         # библиотека затирает переданный ключ нулями, поэтому отдаём копию
-        return bytes(_gost().sign(bytearray(self._gost), streebog, k))
+        return bytes(_gost().sign(bytearray(self._gost), _as_number(streebog), k))
 
 
 def _check_one(name: str, public: bytes, signature: bytes, message: bytes) -> bool:
@@ -193,7 +204,9 @@ def _check_one(name: str, public: bytes, signature: bytes, message: bytes) -> bo
         if name == _GOST:
             return bool(
                 _gost().verify(
-                    bytearray(public), _streebog(message), bytearray(signature)
+                    bytearray(public),
+                    _as_number(_streebog(message)),
+                    bytearray(signature),
                 )
             )
     except (InvalidSignature, ValueError, TypeError):

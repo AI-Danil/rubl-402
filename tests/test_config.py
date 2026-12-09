@@ -214,3 +214,17 @@ def test_public_calendar_addresses_pass(monkeypatch):
     raw = "https://alice.btc.calendar.opentimestamps.org, https://93.184.216.34:8443"
     monkeypatch.setenv("RECEIPT_ANCHOR_URLS", raw)
     assert load_settings().receipt_anchor_urls == raw
+
+
+@pytest.mark.parametrize("bad", ["86401", "1e308"])
+def test_audit_interval_has_a_ceiling(monkeypatch, bad):
+    """Сверка платежей реже раза в сутки — это выключенная сверка: оплаченный,
+    но не зачисленный платёж так и останется незамеченным."""
+    monkeypatch.setenv("AUDIT_INTERVAL_SECONDS", bad)
+    with pytest.raises(ValueError, match="AUDIT_INTERVAL_SECONDS"):
+        load_settings()
+
+
+def test_audit_interval_of_a_day_is_taken(monkeypatch):
+    monkeypatch.setenv("AUDIT_INTERVAL_SECONDS", "86400")
+    assert load_settings().audit_interval_seconds == 86400.0

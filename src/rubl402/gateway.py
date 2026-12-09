@@ -506,7 +506,9 @@ class Gateway:
                 "tool": name,
                 "amount_kopecks": price,
                 "currency": "RUB",
-                "livemode": self._livemode,
+                # боевой запуск, но зачислен платёж тестового магазина ЮKassa:
+                # часть денег на счетах ненастоящая, и пометка обязана это сказать
+                "livemode": self._livemode and not self._ledger.saw_test_payment(),
                 "issued_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "arguments_sha256": digest(arguments),
                 "result_sha256": digest(

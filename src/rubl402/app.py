@@ -26,7 +26,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from rubl402 import prodamus
-from rubl402.anchor import Stamper, anchor_once, parse_urls
+from rubl402.anchor import Stamper, anchor_once, parse_urls, upgrade_pending
 from rubl402.auditor import Auditor
 from rubl402.auth import RateLimiter, address_key, hash_key, new_key, resolve
 from rubl402.cashier import Cashier
@@ -756,7 +756,30 @@ async def anchor_tick(ledger, stamper, wall, interval) -> bool:
             )
         except Exception:  # noqa: BLE001 - заверение уже записано, это только отметка
             _log.warning("Журнал заверен, событие об этом не записано")
-    return True
+    return await _upgrade_tick(ledger, stamper, wall)
+
+
+async def _upgrade_tick(ledger, stamper, wall) -> bool:
+    """Дозаверение в том же такте. «Ещё не в блоке» — обычное состояние: ни
+    события, ни паузы после сбоя. Сбой сети или базы — пауза и следующий круг."""
+    try:
+        done, failed = await upgrade_pending(ledger, stamper, wall())
+    except Exception:  # noqa: BLE001 - база занята: дозаверение подождёт круг
+        _log.warning("Дозаверение журнала не удалось, повтор позже")
+        return False
+    if failed:
+        _log.warning("Календарь не ответил на дозаверение, повтор позже")
+    for seq, height in done:
+        try:
+            # «сообщил»: блок шлюз не проверяет, узла Bitcoin у него нет
+            ledger.add_event(
+                "anchor_confirmed",
+                f"Заверение № {seq}: календарь сообщил блок № {height} в Bitcoin. "
+                "Проверка у проверяющего: ots verify",
+            )
+        except Exception:  # noqa: BLE001 - доказательство уже записано
+            _log.warning("Заверение подтверждено, событие об этом не записано")
+    return not failed
 
 
 async def _anchor_loop(ledger, stamper, wall, interval, sleep=asyncio.sleep):

@@ -195,6 +195,7 @@ async def _probe_bot(settings):
 def _check_receipts(args: argparse.Namespace) -> int:
     """Проверка журнала квитанций: подписи, нумерация, связь каждой с предыдущей,
     сверка с заверениями и с журналом списаний."""
+    from rubl402.anchor import check_proof
     from rubl402.receipts import ReceiptSigner, body_hash, check_chain
 
     try:
@@ -254,10 +255,47 @@ def _check_receipts(args: argparse.Namespace) -> int:
                 f"в квитанции {_rubles(amount)}, списано {_rubles(charges[entry])}."
             )
         seen.add(entry)
+    # Хэш выше сверялся и с негодной отметкой: он записан шлюзом в момент
+    # заверения и остаётся уликой. Доказательством для третьего лица служит
+    # только отметка, которую примет `ots verify`.
+    good = confirmed = 0
+    for anchor in anchors:
+        try:
+            check_proof(anchor["proof"])
+        except (ValueError, RecursionError):
+            print(
+                f"Внимание: заверение № {anchor['seq']} от календаря "
+                f"{_plain(anchor['calendar'])} не является отметкой "
+                "OpenTimestamps, как доказательство не годится."
+            )
+            continue
+        good += 1
+        if anchor["full_proof"] is None:
+            continue
+        try:
+            check_proof(anchor["full_proof"])
+        except (ValueError, RecursionError):
+            print(
+                f"Внимание: полное доказательство заверения № {anchor['seq']} "
+                "не разбирается как отметка; заверение считается ждущим."
+            )
+            continue
+        confirmed += 1
     print(
         f"Квитанций: {len(chain)}. Подписи верны, журнал цел. "
-        f"Заверений: {len(anchors)}, расхождений с ними нет."
+        f"Заверений: {len(anchors)}, годных: {good}, расхождений с журналом нет. "
+        f"Из годных календарь сообщил блок Bitcoin — подтверждено блоком: "
+        f"{confirmed}, ждут подтверждения: {good - confirmed}. "
+        "Блок здесь не проверяется: это делает ots verify."
     )
+    try:
+        check_receipt_secret("RECEIPT_SECRET_KEY", secret)
+    except ValueError:
+        print(
+            "Внимание: секрет квитанций слабый (короче 32 знаков или из "
+            "повторяющихся). Подписи сходятся, но тот, кто подберёт секрет, "
+            "выпустит такие же. Шлюз с таким секретом не запустится."
+        )
     missing = len(charges) - len(seen)
     if missing:
         print(
@@ -336,18 +374,28 @@ def _export_anchor(args: argparse.Namespace) -> int:
             body = out / f"receipt-{anchor['seq']}.json"
             body.write_bytes(canonical(receipts[anchor["seq"]]["body"]))
             proof = out / f"{body.name}.ots"
-            proof.write_bytes(ots_file(bytes.fromhex(anchor["hash"]), anchor["proof"]))
+            full = anchor["full_proof"]
+            proof.write_bytes(
+                ots_file(bytes.fromhex(anchor["hash"]), full or anchor["proof"])
+            )
             print(
                 f"Квитанция № {anchor['seq']}, заверена "
                 f"{anchor['created_at']:%Y-%m-%d %H:%M} UTC через "
                 f"{anchor['calendar']}.\nПроверка: ots verify {proof}"
             )
+            if full is not None:
+                # шлюз блок не проверял: высота — со слов календаря
+                print(
+                    f"Календарь сообщил блок Bitcoin № {anchor['block']}; "
+                    "ots verify сверит это с блокчейном."
+                )
     except OSError:
         return _fail(f"нет доступа к папке: {out}")
-    print(
-        "Блокчейн подтверждает запись через несколько часов; до этого сначала "
-        "выполните: ots upgrade ФАЙЛ.ots"
-    )
+    if any(a["full_proof"] is None for a in chosen):
+        print(
+            "Для заверений без номера блока блокчейн подтверждает запись через "
+            "несколько часов; до этого сначала выполните: ots upgrade ФАЙЛ.ots"
+        )
     return 0
 
 

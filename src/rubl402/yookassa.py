@@ -59,6 +59,8 @@ class PaymentInfo:
     amount: int
     confirmation_url: str | None
     description: str
+    # True — платёж тестового магазина; None — ЮKassa признак не прислала
+    test: bool | None = None
 
 
 @dataclass
@@ -181,12 +183,16 @@ def parse_payment(
     description = raw.get("description", default_description)
     if not isinstance(description, str):
         raise YooKassaBadReply("описание платежа не строка")
+    test = raw.get("test")
+    if test is not None and not isinstance(test, bool):
+        raise YooKassaBadReply("признак тестового платежа не да/нет")
     return PaymentInfo(
         id=_need_str(raw, "id"),
         status=_need_str(raw, "status"),
         amount=_read_amount(raw, default_amount),
         confirmation_url=_read_url(raw),
         description=description,
+        test=test,
     )
 
 

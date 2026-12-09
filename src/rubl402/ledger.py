@@ -138,6 +138,18 @@ CREATE TRIGGER IF NOT EXISTS anchors_no_update BEFORE UPDATE ON anchors
 BEGIN SELECT RAISE(ABORT, 'anchors are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS anchors_no_delete BEFORE DELETE ON anchors
 BEGIN SELECT RAISE(ABORT, 'anchors are append-only'); END;
+CREATE TABLE IF NOT EXISTS anchor_upgrades (
+    seq INTEGER PRIMARY KEY REFERENCES anchors(seq),
+    height INTEGER NOT NULL CHECK (height >= 0),
+    proof BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS anchor_upgrades_no_update
+BEFORE UPDATE ON anchor_upgrades
+BEGIN SELECT RAISE(ABORT, 'anchor upgrades are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS anchor_upgrades_no_delete
+BEFORE DELETE ON anchor_upgrades
+BEGIN SELECT RAISE(ABORT, 'anchor upgrades are append-only'); END;
 CREATE TABLE IF NOT EXISTS open_charges (
     entry_id INTEGER PRIMARY KEY REFERENCES entries(id)
 );
@@ -595,8 +607,23 @@ class Ledger:
             "created_at": _dt(row["created_at"]),
         }
 
+    def add_anchor_upgrade(self, seq: int, height: int, proof: bytes) -> None:
+        """Полное доказательство после записи в блок. Отдельной строкой: записи
+        заверений не меняются, и исходный ответ календаря остаётся как был."""
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO anchor_upgrades(seq, height, proof, created_at) "
+                "VALUES (?,?,?,?)",
+                (seq, height, bytes(proof), _ts(_now())),
+            )
+
     def anchors(self) -> list[dict]:
-        """Все заверения по порядку номеров: с ними сверяется журнал квитанций."""
+        """Все заверения по порядку номеров: с ними сверяется журнал квитанций.
+        block и full_proof — None, пока календарь не сообщил блок."""
+        rows = self._q(
+            "SELECT a.*, u.height AS block, u.proof AS full_proof FROM anchors a "
+            "LEFT JOIN anchor_upgrades u ON u.seq = a.seq ORDER BY a.seq"
+        )
         return [
             {
                 "seq": row["seq"],
@@ -604,8 +631,12 @@ class Ledger:
                 "calendar": row["calendar"],
                 "proof": bytes(row["proof"]),
                 "created_at": _dt(row["created_at"]),
+                "block": row["block"],
+                "full_proof": None
+                if row["full_proof"] is None
+                else bytes(row["full_proof"]),
             }
-            for row in self._q("SELECT * FROM anchors ORDER BY seq")
+            for row in rows
         ]
 
     def settled_charges(self) -> dict[int, int]:
@@ -1094,6 +1125,13 @@ class Ledger:
                 ).rowcount
                 > 0
             )
+
+    def saw_test_payment(self) -> bool:
+        """Зачислялся ли хоть один платёж тестового магазина: с этого момента
+        деньги на счетах нельзя называть настоящими."""
+        return bool(
+            self._q("SELECT 1 FROM notes WHERE kind = 'test_payment' AND key = 'seen'")
+        )
 
     def defer(self, kind: str, key: str, data: str = "") -> bool:
         with self._tx() as db:

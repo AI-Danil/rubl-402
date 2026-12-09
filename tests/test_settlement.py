@@ -230,3 +230,35 @@ async def test_check_row_registered_payment_helper_row(ledger, yk, acc):
     yk.created_at["p-direct"] = datetime.now(UTC)
     row = ledger.payment("p-direct")
     assert await check_row(ledger, yk, row, alarm=True) == "waiting"
+
+
+# --- платёж тестового магазина: деньги зачисляются как обычно, но след остаётся ---
+
+
+async def test_settle_notes_a_test_shop_payment_once(ledger, yk, acc):
+    for _ in range(2):
+        info, row = await make_payment_row(ledger, yk, acc)
+        paid = PaymentInfo(info.id, "succeeded", 30000, None, "", test=True)
+        assert settle_payment(ledger, paid, row, alarm=True).status == "credited"
+    assert ledger.balance(acc) == 60000  # зачисление не изменилось
+    assert kinds(ledger).count("test_payment_credited") == 1
+    assert ledger.saw_test_payment() is True
+
+
+@pytest.mark.parametrize("mark", [False, None])
+async def test_settle_live_or_unmarked_payment_leaves_no_test_trace(
+    ledger, yk, acc, mark
+):
+    info, row = await make_payment_row(ledger, yk, acc)
+    paid = PaymentInfo(info.id, "succeeded", 30000, None, "", test=mark)
+    assert settle_payment(ledger, paid, row, alarm=True).status == "credited"
+    assert "test_payment_credited" not in kinds(ledger)
+    assert ledger.saw_test_payment() is False
+
+
+async def test_settle_refused_test_payment_leaves_no_test_trace(ledger, yk, acc):
+    """Не зачислен — значит тестовых денег на счетах нет."""
+    info, row = await make_payment_row(ledger, yk, acc)
+    bad = PaymentInfo(info.id, "succeeded", 99900, None, "", test=True)
+    assert settle_payment(ledger, bad, row, alarm=True).status == "invalid"
+    assert ledger.saw_test_payment() is False

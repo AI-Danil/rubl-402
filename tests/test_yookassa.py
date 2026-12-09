@@ -656,3 +656,27 @@ async def test_fake_invoice_lifecycle_in_live_shape():
     assert (await fake.get_invoice(other.id)).status == "canceled"
     with pytest.raises(YooKassaError):
         await fake.get_invoice("in-неизвестный")
+
+
+RUB_1 = {"value": "1.00", "currency": "RUB"}
+
+
+@pytest.mark.parametrize(("given", "expected"), [(True, True), (False, False)])
+def test_parse_payment_keeps_the_test_shop_mark(given, expected):
+    raw = {"id": "p1", "status": "pending", "amount": RUB_1, "test": given}
+    assert parse_payment(raw).test is expected
+
+
+def test_parse_payment_without_the_mark_does_not_guess():
+    raw = {"id": "p1", "status": "pending", "amount": RUB_1}
+    assert parse_payment(raw).test is None
+
+
+@pytest.mark.parametrize("bad", ["true", 1, 0, "no", []])
+def test_parse_payment_refuses_a_mark_that_is_not_yes_or_no(bad):
+    """«1» или строка вместо да/нет — это ответ не той формы; принять его за
+    «боевой» значило бы назвать тестовые деньги настоящими."""
+    raw = {"id": "p1", "status": "pending", "amount": RUB_1, "test": bad}
+    assert parse_payment({**raw, "test": True}).test is True  # остальное в порядке
+    with pytest.raises(YooKassaBadReply, match="признак"):
+        parse_payment(raw)

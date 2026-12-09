@@ -11,9 +11,11 @@
 """
 
 import asyncio
+import hashlib
 import ipaddress
 import re
 from datetime import datetime, timedelta
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import httpx2
@@ -41,8 +43,19 @@ _MAX_DEPTH = 256
 _MAX_ATTESTATION = 8192
 _MAX_URI = 1000
 _ATT_PENDING = bytes.fromhex("83dfe30d2ef90c8e")
+_ATT_BITCOIN = bytes.fromhex("0588960d73d71901")
 # подтверждения в блоке (Биткойн, Лайткойн): содержимое — высота блока
-_ATT_BLOCK = (bytes.fromhex("0588960d73d71901"), bytes.fromhex("06869a0d73d71b45"))
+_ATT_BLOCK = (_ATT_BITCOIN, bytes.fromhex("06869a0d73d71b45"))
+# keccak256 (0x67) здесь не исполняется: в python-opentimestamps это исходный
+# Keccak из Cryptodome, а hashlib даёт только sha3_256 с другим дополнением —
+# подстановка дала бы другой коммитмент молча.
+_HASHES = {0x02: "sha1", 0x03: "ripemd160", 0x08: "sha256"}
+# Раньше часа календарь почти наверняка ответит «ещё не готово»; старше 30 дней
+# запись, не подтверждённую до сих пор, календарь скорее всего потерял, и опрос
+# каждые десять минут годами — это нагрузка без пользы. Такую дозаверяют вручную:
+# ots upgrade у проверяющего.
+UPGRADE_AFTER = timedelta(hours=1)
+UPGRADE_UNTIL = timedelta(days=30)
 _URI_CHARS = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/:"
 )
@@ -52,6 +65,17 @@ _NUMERIC_HOST = re.compile(r"(?:0x[0-9a-f]*|[0-9]+)(?:\.(?:0x[0-9a-f]*|[0-9]+))*
 
 class AnchorError(Exception):
     """Ни один календарь не принял хэш."""
+
+
+class NotFound(httpx2.HTTPError):
+    """Ответ 404. Для дозаверения это «ещё не в блоке», а не сбой."""
+
+
+class _Attestation(NamedTuple):
+    kind: bytes
+    height: int | None  # у подтверждений в блоке
+    msg: bytes | None  # сообщение, к которому оно относится (коммитмент)
+    start: int  # где в отметке начинается его ветвь, вместе с 0xff
 
 
 def parse_urls(name: str, raw: str) -> tuple[str, ...]:
@@ -124,15 +148,17 @@ class _Reader:
         return self.take(size)
 
 
-def _attestation(reader: _Reader) -> None:
+def _attestation(reader: _Reader) -> tuple[bytes, int | None]:
     tag = reader.take(8)
     payload = _Reader(reader.varbytes(_MAX_ATTESTATION))
+    height = None
     if tag == _ATT_PENDING:
         uri = payload.varbytes(_MAX_URI, 1)
         if not _URI_CHARS.issuperset(uri):
             raise ValueError("недопустимый адрес календаря в отметке")
     elif tag in _ATT_BLOCK:
-        if payload.varuint() > 2**32 - 1:
+        height = payload.varuint()
+        if height > 2**32 - 1:
             raise ValueError("недопустимая высота блока")
     else:
         # Эталонный клиент неизвестную метку пропускает; здесь это отказ: иначе
@@ -140,21 +166,58 @@ def _attestation(reader: _Reader) -> None:
         raise ValueError("неизвестный вид подтверждения")
     if payload.pos != len(payload.data):
         raise ValueError("лишние байты в подтверждении")
+    return tag, height
 
 
-def _timestamp(reader: _Reader, msg_len: int, depth: int) -> None:
+def _apply(tag: int, arg: bytes, msg: bytes) -> bytes:
+    """Операция отметки над сообщением, как в python-opentimestamps (core/op.py)."""
+    if tag == _OP_APPEND:
+        return msg + arg
+    if tag == _OP_PREPEND:
+        return arg + msg
+    if tag == _OP_REVERSE:
+        return msg[::-1]
+    if tag == _OP_HEXLIFY:
+        return msg.hex().encode()
+    if tag not in _HASHES:
+        raise ValueError("операция keccak256 не поддерживается: в hashlib её нет")
+    try:
+        return hashlib.new(_HASHES[tag], msg).digest()
+    except ValueError:  # ripemd160 есть не в каждой сборке OpenSSL
+        raise ValueError(
+            f"операция {_HASHES[tag]} не поддерживается этой сборкой OpenSSL"
+        ) from None
+
+
+def _timestamp(
+    reader: _Reader,
+    msg_len: int,
+    depth: int,
+    msg: bytes | None = None,
+    found: list[_Attestation] | None = None,
+) -> list[tuple[int, int]]:
     """Отметка: ветви через 0xff, в каждой — подтверждение (0x00) либо операция и
-    за ней отметка её итога. Любая ветвь кончается подтверждением."""
+    за ней отметка её итога. Любая ветвь кончается подтверждением.
+
+    С msg операции исполняются, и в found попадают подтверждения вместе с
+    сообщением, к которому относятся. Возвращает границы ветвей без 0xff: по ним
+    ответ календаря вставляется ветвями в отметку при дозаверении."""
     if depth > _MAX_DEPTH:
         raise ValueError("отметка слишком глубока")
+    spans = []
     while True:
+        start = reader.pos
         tag = reader.byte()
         more = tag == 0xFF
         if more:
             tag = reader.byte()
+        body = reader.pos - 1
         if tag == 0x00:
-            _attestation(reader)
+            kind, height = _attestation(reader)
+            if found is not None:
+                found.append(_Attestation(kind, height, msg, start))
         else:
+            arg = b""
             if tag in _UNARY_OPS:
                 result = _UNARY_OPS[tag]
             elif tag == _OP_REVERSE:
@@ -162,14 +225,17 @@ def _timestamp(reader: _Reader, msg_len: int, depth: int) -> None:
             elif tag == _OP_HEXLIFY:
                 result = msg_len * 2
             elif tag in (_OP_APPEND, _OP_PREPEND):
-                result = msg_len + len(reader.varbytes(_MAX_MSG, 1))
+                arg = reader.varbytes(_MAX_MSG, 1)
+                result = msg_len + len(arg)
             else:
                 raise ValueError("неизвестная операция")
             if result > _MAX_MSG:
                 raise ValueError("итог операции слишком длинный")
-            _timestamp(reader, result, depth + 1)
+            child = None if msg is None else _apply(tag, arg, msg)
+            _timestamp(reader, result, depth + 1, child, found)
+        spans.append((body, reader.pos))
         if not more:
-            return
+            return spans
 
 
 def check_proof(proof: bytes) -> None:
@@ -185,6 +251,26 @@ def check_proof(proof: bytes) -> None:
     _timestamp(reader, 32, 0)
     if reader.pos != len(reader.data):
         raise ValueError("лишние байты после отметки")
+
+
+def _walk(msg: bytes, proof: bytes) -> tuple[list[_Attestation], list[tuple[int, int]]]:
+    """Исполнить отметку над msg: подтверждения с их сообщениями и границы ветвей
+    верхнего уровня. ValueError — не отметка или операция не поддерживается."""
+    if not 0 < len(proof) <= MAX_PROOF_BYTES:
+        raise ValueError("недопустимый размер отметки")
+    found: list[_Attestation] = []
+    reader = _Reader(bytes(proof))
+    spans = _timestamp(reader, len(msg), 0, msg, found)
+    if reader.pos != len(reader.data):
+        raise ValueError("лишние байты после отметки")
+    return found, spans
+
+
+def _bitcoin_height(found: list[_Attestation]) -> int:
+    heights = [a.height for a in found if a.kind == _ATT_BITCOIN]
+    if not heights or None in heights:
+        raise ValueError("в ответе нет подтверждения в блоке Bitcoin")
+    return min(h for h in heights if h is not None)
 
 
 async def fetch_limited(
@@ -205,6 +291,8 @@ async def fetch_limited(
         raise ValueError("предел размера и срок должны быть больше нуля")
     async with asyncio.timeout(deadline):
         async with http.stream(method, url, **kwargs) as reply:
+            if reply.status_code == 404:
+                raise NotFound("ответ 404")
             if reply.status_code != 200:
                 raise httpx2.HTTPError("ответ не 200")
             body = bytearray()
@@ -248,6 +336,59 @@ class Stamper:
                 return urlsplit(url).hostname or "", proof
         raise AnchorError
 
+    async def upgrade(
+        self, calendar: str, digest: bytes, proof: bytes
+    ) -> tuple[int, bytes] | None:
+        """(высота блока, полное доказательство) или None, если календарь ещё не
+        готов или его нет в настройках. ValueError — запись или ответ негодны.
+
+        Блок не проверяется: узла Bitcoin у шлюза нет. Высота — то, что сообщил
+        календарь; сверка с блокчейном — `ots verify` у проверяющего.
+        """
+        # Адрес — из настроек по имени узла, а не из ожидающего подтверждения:
+        # его пишет календарь, и по нему шлюз пошёл бы куда угодно.
+        url = next((u for u in self._urls if urlsplit(u).hostname == calendar), None)
+        if url is None:
+            return None
+        found, _ = _walk(digest, proof)
+        waiting = [a for a in found if a.kind == _ATT_PENDING]
+        # Stamper сохраняет ответ одного календаря — в нём одно ожидание. Два —
+        # запись не наша по форме, и какое из них спрашивать, неясно.
+        if len(waiting) != 1 or waiting[0].msg is None:
+            raise ValueError("в записи не одно ожидающее подтверждение")
+        commitment, start = waiting[0].msg, waiting[0].start
+        async with httpx2.AsyncClient(
+            transport=self._transport, timeout=TIMEOUT_S, follow_redirects=False
+        ) as http:
+            try:
+                answer = await fetch_limited(
+                    http,
+                    "GET",
+                    f"{url}/timestamp/{commitment.hex()}",
+                    limit=MAX_PROOF_BYTES,
+                    deadline=CALENDAR_DEADLINE_S,
+                    headers={
+                        "Accept": "application/vnd.opentimestamps.v1",
+                        "User-Agent": "rubl402",
+                    },
+                )
+            except NotFound:
+                return None
+        found, spans = _walk(commitment, answer)
+        height = _bitcoin_height(found)
+        # Ветви ответа встают рядом с ожиданием, каждая через 0xff: так узел
+        # коммитмента получает их все, а старое ожидание остаётся, как при
+        # слиянии в эталонном клиенте.
+        full = (
+            proof[:start]
+            + b"".join(b"\xff" + answer[a:b] for a, b in spans)
+            + proof[start:]
+        )
+        check_proof(full)
+        if _bitcoin_height(_walk(digest, full)[0]) != height:
+            raise ValueError("ответ не встал в отметку")
+        return height, full
+
 
 async def anchor_once(
     ledger: Ledger, stamper: Stamper, now: datetime, interval: timedelta
@@ -265,3 +406,39 @@ async def anchor_once(
     calendar, proof = await stamper.stamp(bytes.fromhex(head[1]))
     ledger.add_anchor(head[0], head[1], calendar, proof)
     return head[0]
+
+
+async def upgrade_pending(
+    ledger: Ledger, stamper: Stamper, now: datetime
+) -> tuple[list[tuple[int, int]], bool]:
+    """Один проход дозаверения: не больше одного запроса на запись.
+
+    Возвращает дозаверенные (номер, высота) и признак сбоя. «Ещё не готово» —
+    не сбой. Сбой одной записи не мешает следующим; ошибка базы уходит наверх.
+    """
+    done, failed = [], False
+    for record in ledger.anchors():
+        if record["block"] is not None:
+            continue
+        if not UPGRADE_AFTER <= now - record["created_at"] <= UPGRADE_UNTIL:
+            continue
+        digest = bytes.fromhex(record["hash"])
+        # Заглушка, сохранённая до проверки ответа, keccak или не одно ожидание —
+        # свойство записи, а не сбой: спрашивать по ней нечего ни сейчас, ни
+        # потом, а о негодной отметке предупреждает check-receipts.
+        try:
+            found, _ = _walk(digest, record["proof"])
+        except (ValueError, RecursionError):
+            continue
+        if sum(a.kind == _ATT_PENDING for a in found) != 1:
+            continue
+        try:
+            result = await stamper.upgrade(record["calendar"], digest, record["proof"])
+        except (httpx2.HTTPError, TimeoutError, ValueError, RecursionError):
+            failed = True
+            continue
+        if result is None:
+            continue
+        ledger.add_anchor_upgrade(record["seq"], *result)
+        done.append((record["seq"], result[0]))
+    return done, failed

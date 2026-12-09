@@ -102,6 +102,15 @@ def settle_payment(
     except ValueError:
         credited = False  # сумма строки изменилась под нами: решает владелец
     if credited:
+        # Тестовые деньги зачисляются как любые другие: магазин тестовый целиком.
+        # Но квитанции после этого не вправе называть списания боевыми.
+        if info.test is True and ledger.note_once("test_payment", "seen"):
+            ledger.add_event(
+                "test_payment_credited",
+                f"Платёж {expected} пришёл из тестового магазина ЮKassa: квитанции "
+                "этого шлюза дальше помечаются как тестовые.",
+                fresh.account_id,
+            )
         return Settled("credited", paid)
     after = ledger.payment_by_row(fresh.row_id)
     if after is not None and after.credited:
