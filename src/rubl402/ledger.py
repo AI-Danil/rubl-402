@@ -654,6 +654,47 @@ class Ledger:
         )
         return {row["id"]: row["amount"] for row in rows}
 
+    def note_receipt_gaps(self) -> list[int]:
+        """Закрытые списания без квитанции, о которых ещё не сообщалось.
+
+        Так выходит, когда процесс остановился между закрытием списания и
+        подписью: деньги взяты, записи о сбое нет, и без этой сверки продавец
+        узнал бы о дыре только из check-receipts. Задним числом квитанция не
+        выдаётся: она заверяла бы результат, который покупатель мог не получить.
+        Списания до первой квитанции не считаются — квитанции включили позже.
+        Вызывается на старте, пока этот процесс сам ничего не подписывает; если
+        журнал ведут два процесса, второй может застать чужую подпись на полпути
+        и сообщить о списании, квитанция которого появится через мгновение.
+        """
+        charges = self.settled_charges()
+        with self._tx() as db:
+            first = db.execute("SELECT MIN(entry_id) AS e FROM receipts").fetchone()[
+                "e"
+            ]
+            if first is None:
+                return []
+            have = {r["entry_id"] for r in db.execute("SELECT entry_id FROM receipts")}
+            fresh = []
+            for entry in sorted(charges):
+                if entry <= first or entry in have:
+                    continue
+                if db.execute(
+                    "INSERT OR IGNORE INTO notes(kind, key) VALUES (?,?)",
+                    ("receipt_gap", str(entry)),
+                ).rowcount:
+                    # в той же транзакции, что и метка: иначе остановка между
+                    # ними оставила бы метку без события, и о дыре не узнал бы никто
+                    self._event(
+                        db,
+                        "receipt_missing",
+                        f"Списание № {entry} закрыто, квитанции на него нет: шлюз "
+                        "остановился до подписи или подпись не удалась. Задним "
+                        "числом квитанция не выдаётся.",
+                        None,
+                    )
+                    fresh.append(entry)
+        return fresh
+
     def recover_open_charges(self) -> int:
         with self._tx() as db:
             ids = [

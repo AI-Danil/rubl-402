@@ -1195,3 +1195,37 @@ def test_check_receipts_is_quiet_about_a_strong_secret(tmp_path, monkeypatch, ca
     monkeypatch.setenv("RECEIPT_SECRET_KEY", strong)
     assert _check(path) == 0
     assert "слабый" not in capsys.readouterr().out
+
+
+# --- списание без квитанции после падения ---------------------------------
+
+
+def test_charge_left_without_receipt_is_reported_once(ledger, acc_with_10000, signer):
+    first = _charge(ledger, acc_with_10000)
+    _issue(ledger, signer, first)
+    lost = _charge(ledger, acc_with_10000)  # процесс умер до подписи
+    third = _charge(ledger, acc_with_10000)
+    _issue(ledger, signer, third)
+    assert ledger.note_receipt_gaps() == [lost]
+    assert ledger.note_receipt_gaps() == []
+    missing = [e for e in ledger.events() if e["kind"] == "receipt_missing"]
+    assert len(missing) == 1
+    assert f"№ {lost}" in missing[0]["text"]
+
+
+def test_charges_before_receipts_were_switched_on_are_not_gaps(
+    ledger, acc_with_10000, signer
+):
+    _charge(ledger, acc_with_10000)  # квитанции ещё не включены
+    second = _charge(ledger, acc_with_10000)
+    _issue(ledger, signer, second)
+    assert ledger.note_receipt_gaps() == []
+
+
+def test_open_and_reversed_charges_are_not_gaps(ledger, acc_with_10000, signer):
+    first = _charge(ledger, acc_with_10000)
+    _issue(ledger, signer, first)
+    ledger.charge(acc_with_10000, 500, "search")  # ещё открыто
+    undone = ledger.charge(acc_with_10000, 500, "search")
+    ledger.reverse(undone)
+    assert ledger.note_receipt_gaps() == []

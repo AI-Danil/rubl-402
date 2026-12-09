@@ -633,7 +633,13 @@ def build_app(
             tasks: list[asyncio.Task] = []
             try:
                 await _on_start(
-                    settings, ledger, gateway, yookassa, wall, probe_yookassa
+                    settings,
+                    ledger,
+                    gateway,
+                    yookassa,
+                    wall,
+                    probe_yookassa,
+                    receipts_on=signer is not None,
                 )
                 tasks.append(asyncio.create_task(_retry_loop(gateway)))
                 tasks.append(asyncio.create_task(_outbox_loop(ledger, notifier)))
@@ -748,6 +754,9 @@ async def anchor_tick(ledger, stamper, wall, interval) -> bool:
                 )
         except Exception:  # noqa: BLE001
             _log.warning("Журнал квитанций не заверен, событие не записано")
+        # Календарь может не принимать новое, но отдавать готовое: старые
+        # заверения дозаверяются и в такте, где новое не удалось.
+        await _upgrade_tick(ledger, stamper, wall)
         return False
     if seq is not None:
         try:
@@ -821,10 +830,14 @@ async def _on_start(
     yookassa,
     wall: Callable[[], datetime],
     probe: bool,
+    receipts_on: bool = False,
 ) -> None:
     # Восстановление здесь, а не в Ledger.__init__: иначе команды revoke и approve
     # отменяли бы живые списания работающего шлюза.
     recovered = ledger.recover_open_charges()
+    if receipts_on:
+        # после отмены открытых: отменённое списание квитанции и не ждёт
+        ledger.note_receipt_gaps()
     if recovered:
         ledger.enqueue_notice(
             f"После перезапуска отменено открытых списаний: {recovered}. "

@@ -205,6 +205,9 @@ def _timestamp(
     if depth > _MAX_DEPTH:
         raise ValueError("отметка слишком глубока")
     spans = []
+    # Одна и та же операция или подтверждение дважды в одном узле: эталонный
+    # клиент такой файл не принимает, значит и доказательством он не служит.
+    seen: set[bytes] = set()
     while True:
         start = reader.pos
         tag = reader.byte()
@@ -214,6 +217,7 @@ def _timestamp(
         body = reader.pos - 1
         if tag == 0x00:
             kind, height = _attestation(reader)
+            mark = reader.data[body : reader.pos]
             if found is not None:
                 found.append(_Attestation(kind, height, msg, start))
         else:
@@ -231,8 +235,12 @@ def _timestamp(
                 raise ValueError("неизвестная операция")
             if result > _MAX_MSG:
                 raise ValueError("итог операции слишком длинный")
+            mark = bytes([tag]) + arg
             child = None if msg is None else _apply(tag, arg, msg)
             _timestamp(reader, result, depth + 1, child, found)
+        if mark in seen:
+            raise ValueError("повтор в узле отметки")
+        seen.add(mark)
         spans.append((body, reader.pos))
         if not more:
             return spans
@@ -267,7 +275,13 @@ def _walk(msg: bytes, proof: bytes) -> tuple[list[_Attestation], list[tuple[int,
 
 
 def _bitcoin_height(found: list[_Attestation]) -> int:
-    heights = [a.height for a in found if a.kind == _ATT_BITCOIN]
+    # Корень Меркла блока — 32 байта: подтверждение над сообщением другой длины
+    # не сойдётся ни с одним блоком, и засчитывать его нельзя.
+    heights = [
+        a.height
+        for a in found
+        if a.kind == _ATT_BITCOIN and a.msg is not None and len(a.msg) == 32
+    ]
     if not heights or None in heights:
         raise ValueError("в ответе нет подтверждения в блоке Bitcoin")
     return min(h for h in heights if h is not None)
@@ -347,8 +361,10 @@ class Stamper:
         """
         # Адрес — из настроек по имени узла, а не из ожидающего подтверждения:
         # его пишет календарь, и по нему шлюз пошёл бы куда угодно.
-        url = next((u for u in self._urls if urlsplit(u).hostname == calendar), None)
-        if url is None:
+        # В записи хранится только имя узла; если адресов с этим именем несколько
+        # (другой порт или путь), спрашиваются все по очереди до первого ответа.
+        urls = [u for u in self._urls if urlsplit(u).hostname == calendar]
+        if not urls:
             return None
         found, _ = _walk(digest, proof)
         waiting = [a for a in found if a.kind == _ATT_PENDING]
@@ -360,19 +376,24 @@ class Stamper:
         async with httpx2.AsyncClient(
             transport=self._transport, timeout=TIMEOUT_S, follow_redirects=False
         ) as http:
-            try:
-                answer = await fetch_limited(
-                    http,
-                    "GET",
-                    f"{url}/timestamp/{commitment.hex()}",
-                    limit=MAX_PROOF_BYTES,
-                    deadline=CALENDAR_DEADLINE_S,
-                    headers={
-                        "Accept": "application/vnd.opentimestamps.v1",
-                        "User-Agent": "rubl402",
-                    },
-                )
-            except NotFound:
+            answer = None
+            for url in urls:
+                try:
+                    answer = await fetch_limited(
+                        http,
+                        "GET",
+                        f"{url}/timestamp/{commitment.hex()}",
+                        limit=MAX_PROOF_BYTES,
+                        deadline=CALENDAR_DEADLINE_S,
+                        headers={
+                            "Accept": "application/vnd.opentimestamps.v1",
+                            "User-Agent": "rubl402",
+                        },
+                    )
+                    break
+                except NotFound:
+                    continue
+            if answer is None:
                 return None
         found, spans = _walk(commitment, answer)
         height = _bitcoin_height(found)

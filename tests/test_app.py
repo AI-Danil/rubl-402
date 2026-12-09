@@ -457,3 +457,28 @@ def test_livemode_string_does_not_build_the_app(tmp_path, value):
         build_app(
             settings, yookassa=FakeYooKassa(), upstream=FakeUpstream(), livemode=value
         )
+
+
+@pytest.mark.parametrize("secret", ["s" * 40, ""])
+async def test_start_reports_a_charge_left_without_receipt(tmp_path, secret):
+    """Процесс умер между закрытием списания и подписью: на старте продавец
+    видит это в журнале. С выключенными квитанциями сообщать не о чем."""
+    from rubl402.receipts import ReceiptSigner
+
+    settings = make_settings(tmp_path, receipt_secret_key=secret)
+    app = build_app(settings, yookassa=FakeYooKassa(), upstream=FakeUpstream())
+    ledger = app.state.ledger
+    account = ledger.create_account("h")
+    register_payment(ledger, account, "pay-gap", 10000, "https://pay.test/x")
+    ledger.credit_payment("pay-gap", 10000)
+    signer = ReceiptSigner("s" * 40)
+    first = ledger.charge(account, 500, "search")
+    ledger.close_charge(first)
+    ledger.add_receipt(
+        first, lambda seq, prev: signer.sign({"seq": seq, "prev": prev, "entry": first})
+    )
+    lost = ledger.charge(account, 500, "search")
+    ledger.close_charge(lost)
+    async with app.router.lifespan_context(app):
+        missing = [e for e in ledger.events() if e["kind"] == "receipt_missing"]
+    assert len(missing) == (1 if secret else 0)

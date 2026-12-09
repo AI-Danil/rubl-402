@@ -59,6 +59,10 @@ def settle_payment(
     if info.status != "succeeded":
         raise ValueError("зачисляется только платёж в статусе succeeded")
     if fresh.credited:
+        if info.id == expected:
+            # зачислен до того, как шлюз научился читать признак, или процесс
+            # умер сразу после зачисления: повторная сверка узнаёт его здесь
+            _note_test(ledger, info, expected, fresh.account_id)
         return Settled("already")
     if info.id != expected:
         _finding(
@@ -97,20 +101,15 @@ def settle_payment(
             alarm=False,
         )
         ledger.reduce_payment_amount(fresh.row_id, paid)
+    # Признак пишется до зачисления: остановка между двумя шагами иначе оставила
+    # бы тестовые деньги на счёте без признака, и квитанции звали бы их боевыми.
+    # Обратная ошибка — признак без зачисления — только делает пометку строже.
+    _note_test(ledger, info, expected, fresh.account_id)
     try:
         credited = ledger.credit_payment(expected, paid)
     except ValueError:
         credited = False  # сумма строки изменилась под нами: решает владелец
     if credited:
-        # Тестовые деньги зачисляются как любые другие: магазин тестовый целиком.
-        # Но квитанции после этого не вправе называть списания боевыми.
-        if info.test is True and ledger.note_once("test_payment", "seen"):
-            ledger.add_event(
-                "test_payment_credited",
-                f"Платёж {expected} пришёл из тестового магазина ЮKassa: квитанции "
-                "этого шлюза дальше помечаются как тестовые.",
-                fresh.account_id,
-            )
         return Settled("credited", paid)
     after = ledger.payment_by_row(fresh.row_id)
     if after is not None and after.credited:
@@ -204,3 +203,17 @@ def _conflict(ledger: Ledger, row: Payment, payment_id: str, *, alarm: bool) -> 
         alarm=alarm,
     )
     return "invalid"
+
+
+def _note_test(
+    ledger: Ledger, info: PaymentInfo, payment_id: str, account_id: int
+) -> None:
+    """Тестовые деньги зачисляются как любые другие: магазин тестовый целиком.
+    Но квитанции после этого не вправе называть списания боевыми."""
+    if info.test is True and ledger.note_once("test_payment", "seen"):
+        ledger.add_event(
+            "test_payment_credited",
+            f"Платёж {payment_id} пришёл из тестового магазина ЮKassa: квитанции "
+            "этого шлюза дальше помечаются как тестовые.",
+            account_id,
+        )

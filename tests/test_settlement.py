@@ -262,3 +262,34 @@ async def test_settle_refused_test_payment_leaves_no_test_trace(ledger, yk, acc)
     bad = PaymentInfo(info.id, "succeeded", 99900, None, "", test=True)
     assert settle_payment(ledger, bad, row, alarm=True).status == "invalid"
     assert ledger.saw_test_payment() is False
+
+
+async def test_test_mark_survives_a_crash_right_after_the_credit(
+    ledger, yk, acc, monkeypatch
+):
+    """Процесс умер сразу после зачисления: признак уже записан, и квитанции
+    не назовут тестовые деньги настоящими."""
+    info, row = await make_payment_row(ledger, yk, acc)
+    paid = PaymentInfo(info.id, "succeeded", 30000, None, "", test=True)
+    real = ledger.credit_payment
+
+    def credit_then_die(*args):
+        real(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ledger, "credit_payment", credit_then_die)
+    with pytest.raises(KeyboardInterrupt):
+        settle_payment(ledger, paid, row, alarm=True)
+    assert ledger.saw_test_payment() is True
+
+
+async def test_test_mark_is_learned_from_an_already_credited_payment(ledger, yk, acc):
+    """Платёж зачислен до того, как шлюз научился читать признак: повторная
+    сверка его узнаёт."""
+    info, row = await make_payment_row(ledger, yk, acc)
+    plain = PaymentInfo(info.id, "succeeded", 30000, None, "")
+    assert settle_payment(ledger, plain, row, alarm=True).status == "credited"
+    assert ledger.saw_test_payment() is False
+    marked = PaymentInfo(info.id, "succeeded", 30000, None, "", test=True)
+    assert settle_payment(ledger, marked, row, alarm=True).status == "already"
+    assert ledger.saw_test_payment() is True

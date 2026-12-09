@@ -471,3 +471,67 @@ def test_a_broken_full_proof_is_a_warning_and_counts_as_waiting(journal, capsys)
     out = capsys.readouterr().out
     assert "полное доказательство заверения № 1" in out
     assert "подтверждено блоком: 0" in out and "ждут подтверждения: 2" in out
+
+
+# --- находки внешней проверки ----------------------------------------------
+
+
+async def test_a_block_over_a_message_that_is_not_32_bytes_is_refused(ledger, anchored):
+    """Корень Меркла в Bitcoin — 32 байта: подтверждение над 20 байтами не
+    проверит ни один клиент, и засчитывать его нельзя."""
+    anchored()
+    calendar = Calendar(body=b"\x03" + block())  # ripemd160 → 20 байт
+    done, failed = await upgrade_pending(
+        ledger, stamper(calendar), ledger.last_anchor()["created_at"] + LATER
+    )
+    assert done == [] and failed is True
+    assert ledger.anchors()[0]["block"] is None
+
+
+def test_the_same_operation_twice_in_one_node_is_not_a_proof():
+    twice = b"\xff\x08" + pending() + b"\x08" + block()
+    with pytest.raises(ValueError):
+        anchor.check_proof(twice)
+
+
+async def test_second_address_of_the_same_host_is_asked_when_the_first_says_404(
+    ledger, anchored
+):
+    anchored()
+
+    class Two(Calendar):
+        def __call__(self, request):
+            self.seen.append((request.method, str(request.url)))
+            if "/two/" in str(request.url):
+                return httpx2.Response(200, content=ANSWER)
+            return httpx2.Response(404)
+
+    calendar = Two()
+    urls = ("https://a.test/one", "https://a.test/two")
+    done, failed = await upgrade_pending(
+        ledger, stamper(calendar, urls), ledger.last_anchor()["created_at"] + LATER
+    )
+    assert [h for _, h in done] == [HEIGHT] and failed is False
+    assert len(calendar.seen) == 2
+
+
+async def test_a_failed_new_anchor_does_not_stop_upgrades_of_old_ones(ledger, anchored):
+    from rubl402 import app as app_module
+
+    _, at = anchored()
+
+    class Half(Calendar):
+        def __call__(self, request):
+            if request.method == "POST":
+                return httpx2.Response(500)
+            return httpx2.Response(200, content=ANSWER)
+
+    # новая квитанция после заверения: такт попробует заверить её и не сможет
+    signer = ReceiptSigner(SECRET)
+    account = ledger.accounts()[0]["id"] if hasattr(ledger, "accounts") else 1
+    entry = ledger.charge(account, 500, "search")
+    ledger.close_charge(entry)
+    ledger.add_receipt(entry, lambda seq, prev: signer.sign({"seq": seq, "prev": prev}))
+    ok = await app_module.anchor_tick(ledger, stamper(Half()), lambda: at + LATER, 60)
+    assert ok is False
+    assert ledger.anchors()[0]["block"] == HEIGHT
