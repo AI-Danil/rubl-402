@@ -228,3 +228,33 @@ def test_audit_interval_has_a_ceiling(monkeypatch, bad):
 def test_audit_interval_of_a_day_is_taken(monkeypatch):
     monkeypatch.setenv("AUDIT_INTERVAL_SECONDS", "86400")
     assert load_settings().audit_interval_seconds == 86400.0
+
+
+def test_receipt_is_off_until_vat_code_is_set(monkeypatch):
+    monkeypatch.delenv("YOOKASSA_RECEIPT_VAT_CODE", raising=False)
+    assert load_settings().yookassa_receipt_vat_code == 0
+    monkeypatch.setenv("YOOKASSA_RECEIPT_VAT_CODE", "4")
+    monkeypatch.setenv("YOOKASSA_RECEIPT_TAX_SYSTEM_CODE", "2")
+    monkeypatch.setenv("YOOKASSA_RECEIPT_SUBJECT", "service")
+    s = load_settings()
+    assert (
+        s.yookassa_receipt_vat_code,
+        s.yookassa_receipt_tax_system_code,
+        s.yookassa_receipt_subject,
+    ) == (4, 2, "service")
+
+
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [
+        ("YOOKASSA_RECEIPT_VAT_CODE", "0"),
+        ("YOOKASSA_RECEIPT_VAT_CODE", "13"),
+        ("YOOKASSA_RECEIPT_VAT_CODE", "20%"),
+        ("YOOKASSA_RECEIPT_TAX_SYSTEM_CODE", "7"),
+        ("YOOKASSA_RECEIPT_SUBJECT", "advance"),
+    ],
+)
+def test_receipt_settings_reject_unknown_values(monkeypatch, name, bad):
+    monkeypatch.setenv(name, bad)
+    with pytest.raises(ValueError):
+        load_settings()

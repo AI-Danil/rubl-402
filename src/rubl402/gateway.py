@@ -21,7 +21,7 @@ from rubl402.money import rub_text
 from rubl402.prices import PriceList
 from rubl402.receipts import META_KEY, ReceiptSigner, digest
 from rubl402.upstream import CallOutcome, ToolDef, Upstream, UpstreamError
-from rubl402.yookassa import YooKassaUnavailable
+from rubl402.yookassa import YooKassaUnavailable, check_email, payer
 
 SERVICE_TOOLS = ("r402_balance", "r402_topup", "r402_support")
 # весь префикс занят шлюзом: такие инструменты продавца скрываются и не вызываются
@@ -45,6 +45,10 @@ _log = logging.getLogger(__name__)
 _NO_TOOL = "такого инструмента нет"
 _YK_DOWN = "оплата временно недоступна, баланс продолжает работать"
 _TOPUP_LIMIT = "пополнение временно недоступно, повторите позже"
+_NEED_EMAIL = (
+    "для кассового чека нужна почта плательщика: спросите её у пользователя "
+    "и передайте аргументом email"
+)
 _CASHIER_FAILED = {
     "topup": "не удалось создать платёж, повторять не нужно: владелец уведомлён",
     "support": "не удалось получить ответ, владелец уведомлён",
@@ -71,6 +75,7 @@ class Gateway:
         free_per_address: int | None = None,
         receipts: ReceiptSigner | None = None,
         livemode: bool = False,
+        payer_email: bool = False,
     ) -> None:
         # Строка "false" из настроек истинна и молча сделала бы тестовый шлюз
         # боевым, поэтому принимается только настоящий bool.
@@ -80,6 +85,7 @@ class Gateway:
         self._prices = prices
         self._upstream = upstream
         self._cashier = cashier
+        self._payer_email = payer_email  # магазин пробивает чек: нужна почта
         self._timeout = upstream_timeout
         self._events = EventThrottle(ledger, EVENT_EVERY_S)
         self._clock = time.monotonic
@@ -154,18 +160,27 @@ class Gateway:
                 "Показать баланс предоплаченного счёта.",
                 schema(None),
             ),
-            ToolDef(
-                "r402_topup",
-                "Пополнить баланс: вернёт ссылку на оплату. "
-                "Аргумент request — желаемая сумма или пожелание словами.",
-                schema("request"),
-            ),
+            self._topup_tool(schema("request")),
             ToolDef(
                 "r402_support",
                 "Вопрос об оплате, балансе или списании.",
                 schema("message"),
             ),
         ]
+
+    def _topup_tool(self, input_schema: dict) -> ToolDef:
+        text = (
+            "Пополнить баланс: вернёт ссылку на оплату. "
+            "Аргумент request — желаемая сумма или пожелание словами."
+        )
+        if self._payer_email:
+            text += (
+                " Аргумент email — почта плательщика: на неё придёт кассовый чек."
+                " Спросите её у пользователя, не подставляйте свою."
+            )
+            input_schema["properties"]["email"] = {"type": "string"}
+            input_schema["required"].append("email")
+        return ToolDef("r402_topup", text, input_schema)
 
     def _sold(self, tool: ToolDef) -> int | None:
         if tool.name.startswith(SERVICE_PREFIX):
@@ -603,7 +618,13 @@ class Gateway:
         method = "topup" if name == "r402_topup" else "support"
         try:
             if method == "topup":
-                return await self._topup(account_id, value, source)
+                email = None
+                if self._payer_email:
+                    email = check_email(arguments.get("email"))
+                    if email is None:
+                        return _error(_NEED_EMAIL)
+                with payer(email):
+                    return await self._topup(account_id, value, source)
             reply = await self._cashier.support(account_id, value, source=source)
             return CallOutcome(reply, False)
         except YooKassaUnavailable:

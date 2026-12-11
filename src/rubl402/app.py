@@ -45,7 +45,7 @@ from rubl402.receipts import KEYS_PATH, ReceiptSigner, body_hash, verify_cached
 from rubl402.saas.transport import checked_transport
 from rubl402.textsafe import strip_links
 from rubl402.upstream import CallOutcome, McpUpstream, ToolDef
-from rubl402.yookassa import McpYooKassa
+from rubl402.yookassa import McpYooKassa, ReceiptRule
 
 _log = logging.getLogger(__name__)
 
@@ -441,6 +441,7 @@ def build_app(
         audit_yk = yookassa
         owned_transport = None
         extra_routes: list = []
+        receipt_rule = None
         if settings.payment_provider == "prodamus":
             built, owned_transport = _prodamus_client(
                 settings,
@@ -453,11 +454,18 @@ def build_app(
                 prodamus.notify_route(settings.prodamus_secret_key, ledger, clock)
             )
         elif yookassa is None:
+            if settings.yookassa_receipt_vat_code:
+                receipt_rule = ReceiptRule(
+                    settings.yookassa_receipt_vat_code,
+                    settings.yookassa_receipt_subject,
+                    settings.yookassa_receipt_tax_system_code or None,
+                )
             yookassa = McpYooKassa(
                 settings.yookassa_mcp_url,
                 settings.yookassa_mcp_token,
                 ledger,
                 "gateway",
+                receipt=receipt_rule,
             )
             audit_yk = McpYooKassa(
                 settings.yookassa_mcp_url,
@@ -524,6 +532,7 @@ def build_app(
             free_per_address=settings.max_concurrent_free_per_address,
             receipts=signer,
             livemode=livemode,
+            payer_email=receipt_rule is not None,
         )
         auditor = Auditor(
             llm, audit_yk, ledger, prices, notifier, clock=clock, now=wall

@@ -24,7 +24,7 @@ class Settings:
     telegram_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
     invoices_enabled: bool = False
-    # payment — create_payment; invoice — create_invoice (магазин требует чек)
+    # payment — create_payment; invoice — create_invoice (счёт с корзиной)
     topup_mode: str = "payment"
     # пределы на адрес для счетов без зачислений; для демо за общим NAT поднимают
     calls_per_minute_per_address: int = 120
@@ -36,6 +36,11 @@ class Settings:
     prodamus_secret_key: str = field(default="", repr=False)
     prodamus_demo_mode: bool = False
     audit_interval_seconds: float = 300.0
+    # Чек 54-ФЗ в платеже и счёте ЮKassa. 0 — чек не передаётся: ставку НДС
+    # шлюз не угадывает, её задаёт продавец (1 — без НДС … 12 — 22/122).
+    yookassa_receipt_vat_code: int = 0
+    yookassa_receipt_tax_system_code: int = 0  # 0 — не передавать; иначе 1–6
+    yookassa_receipt_subject: str = "payment"  # предмет расчёта: payment или service
     # пусто — квитанции выключены; короткий секрет останавливает запуск
     receipt_secret_key: str = field(default="", repr=False)
     # календари OpenTimestamps через запятую; пусто — наружу ничего не уходит
@@ -138,6 +143,14 @@ def _parse_host(name: str, raw: str) -> str:
     return raw
 
 
+def _parse_code(name: str, raw: str, top: int) -> int:
+    # 0 в окружении не принимается: «чек выключен» — это пустая переменная,
+    # а ноль в справочнике ЮKassa ничего не значит.
+    if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= top:
+        raise ValueError(f"{name}: ожидается целое от 1 до {top}")
+    return int(raw)
+
+
 def load_settings() -> Settings:
     values: dict[str, object] = {}
     for f in fields(Settings):
@@ -182,6 +195,14 @@ def load_settings() -> Settings:
             "max_concurrent_free_per_address",
         ):
             values[f.name] = _parse_positive_int(name, raw)
+        elif f.name == "yookassa_receipt_vat_code":
+            values[f.name] = _parse_code(name, raw, 12)
+        elif f.name == "yookassa_receipt_tax_system_code":
+            values[f.name] = _parse_code(name, raw, 6)
+        elif f.name == "yookassa_receipt_subject":
+            if raw not in ("payment", "service"):
+                raise ValueError(f"{name}: ожидается payment или service")
+            values[f.name] = raw
         elif f.name == "topup_mode":
             if raw not in ("payment", "invoice"):
                 raise ValueError(f"{name}: ожидается payment или invoice")

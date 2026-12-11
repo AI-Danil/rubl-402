@@ -6,6 +6,7 @@ import pytest
 from fakes import FakeUpstream, StubCashier
 from helpers import open_charges, register_payment
 
+from rubl402 import yookassa
 from rubl402.cashier import TopupResult, TopupUnavailable
 from rubl402.gateway import MAX_UPSTREAM_BYTES, Gateway
 from rubl402.guard import GuardError
@@ -713,3 +714,54 @@ async def test_gateway_without_fakes_uses_fresh_fixtures(ledger, prices):
     one = Gateway(ledger, prices, FakeUpstream(), StubCashier())
     two = Gateway(ledger, prices, FakeUpstream(), StubCashier())
     assert one._needed is not two._needed
+
+
+# --- почта плательщика для чека ---------------------------------------------------
+
+
+async def test_topup_asks_for_email_when_the_shop_needs_a_receipt(ledger, prices, acc):
+    cashier = StubCashier()
+    gw = Gateway(ledger, prices, FakeUpstream(), cashier, payer_email=True)
+    tools = {t.name: t for t in await gw.list_tools()}
+    topup = tools["r402_topup"]
+    assert topup.input_schema["properties"]["email"]["type"] == "string"
+    assert topup.input_schema["required"] == ["request", "email"]
+    for arguments in ({"request": "300"}, {"request": "300", "email": "не почта"}):
+        out = await gw.call(acc, "r402_topup", arguments)
+        assert out.is_error is True and "email" in out.text
+    assert not [c for c in cashier.calls if c[0] == "topup"]
+
+
+async def test_topup_hands_the_email_to_the_payment_call_only(ledger, prices, acc):
+    seen = []
+
+    class Cashier(StubCashier):
+        async def topup(self, *args, **kwargs):
+            seen.append(yookassa.payer_email())
+            return await super().topup(*args, **kwargs)
+
+    cashier = Cashier()
+    gw = Gateway(ledger, prices, FakeUpstream(), cashier, payer_email=True)
+    out = await gw.call(
+        acc, "r402_topup", {"request": "300", "email": "buyer@example.com"}
+    )
+    assert out.is_error is False and seen == ["buyer@example.com"]
+    assert yookassa.payer_email() is None
+    # Кассир (и модель за ним) почту не получает, в журнале её нет
+    assert "buyer@example.com" not in str(cashier.calls)
+    assert "buyer@example.com" not in str(ledger.events())
+
+
+async def test_topup_without_receipts_ignores_email(gw, stub_cashier, acc):
+    seen = []
+    original = stub_cashier.topup
+
+    async def topup(*args, **kwargs):
+        seen.append(yookassa.payer_email())
+        return await original(*args, **kwargs)
+
+    stub_cashier.topup = topup
+    out = await gw.call(
+        acc, "r402_topup", {"request": "300", "email": "buyer@example.com"}
+    )
+    assert out.is_error is False and seen == [None]

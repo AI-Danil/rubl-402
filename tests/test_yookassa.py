@@ -345,7 +345,7 @@ async def test_create_payment_sends_exact_arguments(ledger):
         [{"id": "p9", "status": "pending", "confirmation_url": "https://pay/p9"}]
     )
     info = await make_client(ledger, call).create_payment(30000)
-    # у живого create_payment аргумента description нет
+    # описания у платежа шлюз не передаёт: только сумма
     assert call.calls == [
         ("create_payment", {"amount": {"value": "300.00", "currency": "RUB"}})
     ]
@@ -680,3 +680,105 @@ def test_parse_payment_refuses_a_mark_that_is_not_yes_or_no(bad):
     assert parse_payment({**raw, "test": True}).test is True  # остальное в порядке
     with pytest.raises(YooKassaBadReply, match="признак"):
         parse_payment(raw)
+
+
+# --- чек 54-ФЗ ------------------------------------------------------------------
+
+RULE = yookassa.ReceiptRule(vat_code=1)
+ITEM_TAIL = {
+    "vat_code": 1,
+    "payment_subject": "payment",
+    "payment_mode": "full_prepayment",
+}
+
+
+async def test_invoice_carries_receipt_for_the_payer(ledger):
+    call = scripted([raw_invoice()])
+    client = McpYooKassa("http://unused", TOKEN, ledger, "test", call, receipt=RULE)
+    with yookassa.payer("buyer@example.com"):
+        await client.create_invoice(30000, "Пополнение", CART, expires())
+    assert call.calls[0][1]["receipt"] == {
+        "customer": {"email": "buyer@example.com"},
+        "items": [
+            {
+                "description": "300 ₽",
+                "amount": {"value": "300.00", "currency": "RUB"},
+                "quantity": 1,
+                **ITEM_TAIL,
+            }
+        ],
+    }
+    # почта плательщика — персональные данные: в журнал вызовов не попадает
+    assert "buyer@example.com" not in str(ledger.mcp_calls())
+
+
+async def test_payment_carries_receipt_and_tax_system(ledger):
+    call = scripted(
+        [{"id": "p9", "status": "pending", "confirmation_url": "https://pay/p9"}]
+    )
+    rule = yookassa.ReceiptRule(vat_code=4, subject="service", tax_system_code=2)
+    client = McpYooKassa("http://unused", TOKEN, ledger, "test", call, receipt=rule)
+    with yookassa.payer("buyer@example.com"):
+        await client.create_payment(30000)
+    receipt = call.calls[0][1]["receipt"]
+    assert receipt["tax_system_code"] == 2
+    assert receipt["items"] == [
+        {
+            "description": "Пополнение баланса",
+            "amount": {"value": "300.00", "currency": "RUB"},
+            "quantity": 1,
+            "vat_code": 4,
+            "payment_subject": "service",
+            "payment_mode": "full_prepayment",
+        }
+    ]
+    assert "buyer@example.com" not in str(ledger.mcp_calls())
+
+
+async def test_receipt_without_payer_email_is_refused_before_sending(ledger):
+    call = scripted([])
+    client = McpYooKassa("http://unused", TOKEN, ledger, "test", call, receipt=RULE)
+    with pytest.raises(CreateRejected):
+        await client.create_payment(30000)
+    with pytest.raises(CreateRejected):
+        await client.create_invoice(30000, "Пополнение", CART, expires())
+    assert call.calls == []
+
+
+async def test_shop_without_receipts_never_sends_the_email(ledger):
+    call = scripted([raw_invoice()])
+    with yookassa.payer("buyer@example.com"):
+        await make_client(ledger, call).create_invoice(
+            30000, "Пополнение", CART, expires()
+        )
+    assert "receipt" not in call.calls[0][1]
+
+
+def test_payer_email_does_not_outlive_the_call():
+    with yookassa.payer("buyer@example.com"):
+        pass
+    assert yookassa.payer_email() is None
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "нет", "a@b", "a b@example.com", "a@exa\nmple.com", "x" * 250 + "@a.ru"]
+)
+def test_bad_email_is_not_an_email(bad):
+    assert yookassa.check_email(bad) is None
+    assert yookassa.check_email(" Buyer@Example.com ") == "Buyer@Example.com"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"vat_code": 0},
+        {"vat_code": 13},
+        {"vat_code": True},
+        {"vat_code": 1, "subject": "advance"},
+        {"vat_code": 1, "tax_system_code": 0},
+        {"vat_code": 1, "tax_system_code": 7},
+    ],
+)
+def test_receipt_rule_refuses_unknown_codes(kwargs):
+    with pytest.raises(ValueError):
+        yookassa.ReceiptRule(**kwargs)

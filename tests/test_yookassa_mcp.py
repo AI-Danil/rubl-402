@@ -220,7 +220,7 @@ async def test_server_rejects_unknown_tool_names(ledger):
         with pytest.raises(YooKassaError):
             await client._call("get_payments_list", {})
         with pytest.raises(YooKassaError):
-            # у живого create_payment аргумента description нет
+            # описания у платежа шлюз не передаёт
             await client._call(
                 "create_payment",
                 {"amount": {"value": "1.00", "currency": "RUB"}, "description": "d"},

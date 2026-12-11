@@ -8,8 +8,11 @@ structuredContent; ошибка — isError и массив текстов [ко
 import asyncio
 import json
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -45,6 +48,7 @@ LIST_DEADLINE_S = 120
 MAX_PAGES = 1000
 PAGE_LIMIT = 100
 MAX_DESCRIPTION = 128
+TOPUP_TITLE = "Пополнение баланса"  # строка чека у платежа без корзины
 _LOG_TEXT = 200
 
 TRANSPORT_ERRORS = (httpx2.HTTPError, OSError, TimeoutError, MCPError)
@@ -115,13 +119,72 @@ class YooKassaForbidden(ToolError):
 
 
 class ReceiptRequired(CreateRejected):
-    """Магазин требует чек, а передать его через MCP нельзя; платёж не создан."""
+    """Магазин не принял платёж из-за чека: его нет или он заполнен не так."""
 
     def __init__(self, code: str, description: str = "", param: str | None = None):
         self.code = code
         self.description = description
         self.param = param
         super().__init__(f"{code}: {description}" + (f" ({param})" if param else ""))
+
+
+VAT_CODES = range(1, 13)  # справка ЮKassa: 1 — без НДС … 12 — 22/122
+TAX_SYSTEM_CODES = range(1, 7)
+RECEIPT_SUBJECTS = ("payment", "service")
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+MAX_EMAIL = 254
+
+
+@dataclass(frozen=True)
+class ReceiptRule:
+    """Как магазин продавца пробивает чек за пополнение (54-ФЗ).
+
+    Ставку и систему налогообложения шлюз не угадывает: неверная ставка — это
+    неверный фискальный документ продавца. Способ расчёта один: полная
+    предоплата, другого для «Чеков от ЮKassa» справка не допускает.
+    """
+
+    vat_code: int
+    subject: str = "payment"
+    tax_system_code: int | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.vat_code) is not int or self.vat_code not in VAT_CODES:
+            raise ValueError("код ставки НДС: целое от 1 до 12")
+        if self.subject not in RECEIPT_SUBJECTS:
+            raise ValueError("предмет расчёта: payment или service")
+        code = self.tax_system_code
+        if code is not None and (type(code) is not int or code not in TAX_SYSTEM_CODES):
+            raise ValueError("код системы налогообложения: целое от 1 до 6")
+
+
+def check_email(raw: object) -> str | None:
+    """Почта плательщика для чека или None, если это не почта."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) > MAX_EMAIL or not _EMAIL.fullmatch(text):
+        return None
+    return text
+
+
+# Почта плательщика идёт от инструмента r402_topup до вызова ЮKassa мимо Кассира:
+# так она не попадает ни в подсказку модели, ни в журнал, ни в аргументы, которые
+# Кассир пишет в события. Переменная контекста своя у каждого запроса.
+_payer: ContextVar[str | None] = ContextVar("rubl402_payer_email", default=None)
+
+
+def payer_email() -> str | None:
+    return _payer.get()
+
+
+@contextmanager
+def payer(email: str | None) -> Iterator[None]:
+    token = _payer.set(email)
+    try:
+        yield
+    finally:
+        _payer.reset(token)
 
 
 class YooKassa(Protocol):
@@ -245,9 +308,12 @@ class McpYooKassa:
         ledger: Ledger,
         actor: str,
         call_tool: Callable[[str, dict], Awaitable[dict]] | None = None,
+        *,
+        receipt: ReceiptRule | None = None,
     ) -> None:
         if not token:
             raise ValueError("токен MCP ЮKassa пуст")
+        self._receipt = receipt
         self._url = url
         self._token = token
         self._ledger = ledger
@@ -383,15 +449,44 @@ class McpYooKassa:
             return CreateRejected(str(exc))
         return YooKassaBadReply(str(exc))
 
+    def _with_receipt(self, args: dict, lines: list[tuple[str, int, int]]) -> dict:
+        """Аргументы для отправки: с чеком, если магазину он нужен.
+
+        В журнал вызовов уходят исходные args, без чека: в нём почта плательщика.
+        """
+        rule = self._receipt
+        if rule is None:
+            return args
+        email = check_email(payer_email())
+        if email is None:
+            raise CreateRejected("для чека нужна почта плательщика")
+        receipt: dict = {
+            "customer": {"email": email},
+            "items": [
+                {
+                    "description": title,
+                    "amount": {"value": to_value(price), "currency": "RUB"},
+                    "quantity": quantity,
+                    "vat_code": rule.vat_code,
+                    "payment_subject": rule.subject,
+                    "payment_mode": "full_prepayment",
+                }
+                for title, price, quantity in lines
+            ],
+        }
+        if rule.tax_system_code is not None:
+            receipt["tax_system_code"] = rule.tax_system_code
+        return {**args, "receipt": receipt}
+
     async def create_payment(self, amount: int) -> PaymentInfo:
-        # У живого create_payment аргумента description нет: только сумма.
         if type(amount) is not int or amount <= 0:
             raise CreateRejected("сумма должна быть целым числом копеек больше нуля")
         args = {"amount": {"value": to_value(amount), "currency": "RUB"}}
+        sent = self._with_receipt(args, [(TOPUP_TITLE, amount, 1)])
 
         async def work() -> PaymentInfo:
             try:
-                raw = await self._call("create_payment", args)
+                raw = await self._call("create_payment", sent)
             except ToolError as exc:
                 raise self._refusal(exc) from None
             return parse_payment(raw, default_amount=amount)
@@ -451,10 +546,13 @@ class McpYooKassa:
             "expires_at": expires_at.astimezone(UTC).strftime(DATE_FORMAT),
             "description": description,
         }
+        sent = self._with_receipt(
+            args, [(i["description"], i["price"], i["quantity"]) for i in cart]
+        )
 
         async def work() -> InvoiceInfo:
             try:
-                raw = await self._call("create_invoice", args)
+                raw = await self._call("create_invoice", sent)
             except ToolError as exc:
                 raise self._refusal(exc) from None
             return parse_invoice(raw)

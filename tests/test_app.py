@@ -482,3 +482,16 @@ async def test_start_reports_a_charge_left_without_receipt(tmp_path, secret):
     async with app.router.lifespan_context(app):
         missing = [e for e in ledger.events() if e["kind"] == "receipt_missing"]
     assert len(missing) == (1 if secret else 0)
+
+
+@pytest.mark.parametrize(("vat", "asks"), [(4, True), (0, False)])
+async def test_receipt_setting_makes_topup_ask_for_email(tmp_path, vat, asks):
+    """Чек включён настройкой — шлюз сам просит почту плательщика; без настройки
+    инструмент прежний. Собирается настоящий клиент ЮKassa, сети на сборке нет."""
+    settings = make_settings(tmp_path, yookassa_receipt_vat_code=vat)
+    app = build_app(settings, upstream=FakeUpstream())
+    try:
+        tools = {t.name: t for t in await app.state.gateway.list_tools()}
+        assert ("email" in tools["r402_topup"].input_schema["properties"]) is asks
+    finally:
+        app.state.ledger.close()
